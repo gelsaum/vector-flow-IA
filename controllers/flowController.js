@@ -14,6 +14,40 @@ function normalizeText(text) {
     return String(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 }
 
+function isExplicitBookingConfirmation(text) {
+    const stripped = String(text || '').replace(/^\[(?:Áudio|Audio) transcrito\]:\s*/i, '');
+    const norm = normalizeText(stripped).replace(/[.!?,;:]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!norm) return false;
+
+    // Se houver qualquer palavra de negação, dúvida ou pedido de alteração, não confirma automaticamente
+    if (/\b(nao|no|mas|pero|mudar|muda|trocar|troca|alterar|altera|corrigir|corrige|cambiar|cambia|corregir|corrige|outro|outra|otra|diferente|cancelar|cancela|errado|incorrecto)\b/.test(norm)) {
+        return false;
+    }
+
+    return /^(1|s|si|sim|yes|ok|okay|dale|claro|confirmo|confirmar|correto|correcto|perfeito|perfecto|tudo certo|todo bien|esta bien|esta correcto|pode confirmar|pode salvar|pode agendar|pode marcar|puedes confirmar|puedes agendar|si confirmo|sim confirmo|sim pode confirmar|sim tudo certo|si todo correcto|si esta bien)$/.test(norm);
+}
+
+function formatBookingConfirmedReply(lang, booking, res) {
+    const codeLine = res?.numero_cita
+        ? (lang === 'pt' ? `\n• *Código:* ${res.numero_cita}` : `\n• *Código:* ${res.numero_cita}`)
+        : '';
+    if (lang === 'pt') {
+        return `✅ *Agendamento confirmado!*\n\n• *Nome:* ${booking.cliente_nome}\n• *Serviço:* ${booking.servicio_nome}\n• *Profissional:* ${booking.profesional_nome}\n• *Data:* ${booking.fecha}\n• *Horário:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos um lembrete 20 minutos antes. Até lá!`;
+    }
+    return `✅ *¡Cita confirmada!*\n\n• *Nombre:* ${booking.cliente_nome}\n• *Servicio:* ${booking.servicio_nome}\n• *Profesional:* ${booking.profesional_nome}\n• *Fecha:* ${booking.fecha}\n• *Horario:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos un recordatorio 20 minutos antes. ¡Te esperamos!`;
+}
+
+function formatBookingUnavailableReply(lang, booking, res) {
+    if (res?.reason === 'taken') {
+        return lang === 'pt'
+            ? `⚠️ O horário *${booking.hora_inicio}* em *${booking.fecha}* acabou de ser reservado por outro cliente. Qual outro horário você prefere?`
+            : `⚠️ El horario *${booking.hora_inicio}* del *${booking.fecha}* acaba de ser reservado por otro cliente. ¿Qué otro horario prefieres?`;
+    }
+    return lang === 'pt'
+        ? `⚠️ Não foi possível confirmar esse horário (${res?.message || 'dados inválidos'}). Qual ajuste você gostaria de fazer?`
+        : `⚠️ No se pudo confirmar ese horario (${res?.message || 'datos inválidos'}). ¿Qué ajuste te gustaría hacer?`;
+}
+
 class FlowController {
     async notifyWaitlistForDate(dateStr, servicesOverrides = {}) {
         const sess = servicesOverrides.sessionService || sessionService;
@@ -104,7 +138,8 @@ class FlowController {
             }
 
             let detectedLang = gate.lang;
-            if (gate.langConfident) {
+            let langConfident = gate.langConfident;
+            if (langConfident) {
                 await sess.upsertCustomer(phone, { preferred_lang: detectedLang });
             }
 
@@ -162,6 +197,7 @@ class FlowController {
                 audioText = transcribed;
                 const audioLang = guard.detectLanguageWithConfidence(transcribed, detectedLang);
                 detectedLang = audioLang.lang;
+                langConfident = audioLang.confident || langConfident;
                 if (audioLang.confident) {
                     await sess.upsertCustomer(phone, { preferred_lang: detectedLang });
                 }
@@ -222,12 +258,12 @@ class FlowController {
                 phone,
                 {
                     text: message.mediaType === 'audio' ? '' : textForAi,
-                    audioText: audioText ? `[Áudio transcrito]: ${audioText}` : '',
+                    audioText: audioText ? `${detectedLang === 'es' ? '[Audio transcrito]' : '[Áudio transcrito]'}: ${audioText}` : '',
                     image: imageAnalysis,
                     meta: {
                         from,
                         lang: detectedLang,
-                        langConfident: gate.langConfident,
+                        langConfident,
                         mediaType: message.mediaType || 'text'
                     }
                 },
@@ -248,18 +284,112 @@ class FlowController {
                             return { status: 'strike_merged', reply: strike.reply };
                         }
 
-                        const userTurnText = combined || batch.images.map((i) => i?.summary).filter(Boolean).join(' | ');
+                        const imageNotes = (batch.images || [])
+                            .map((i) => {
+                                if (!i?.summary) return '';
+                                const svc = i.matched_service_name ? ` (serviço: ${i.matched_service_name})` : '';
+                                return `[Foto analisada: ${i.summary}${svc}]`;
+                            })
+                            .filter(Boolean)
+                            .join(' | ');
+
+                        const userTurnText = combined || (batch.images || []).map((i) => i?.summary).filter(Boolean).join(' | ');
                         if (!userTurnText) {
                             return { status: 'empty_ignored' };
                         }
 
-                        await sess.addHistory(phone, 'user', userTurnText, batch.meta.mediaType);
+                        const historyUserText = combined && imageNotes
+                            ? `${combined}\n${imageNotes}`
+                            : (imageNotes || userTurnText);
+
+                        await sess.addHistory(phone, 'user', historyUserText, batch.meta.mediaType);
+
+                        const currentSession = await sess.getSession(phone);
+                        if (currentSession.step === 'AWAITING_BOOKING_CONFIRMATION' && currentSession.data?.pendingBooking) {
+                            const pending = currentSession.data.pendingBooking;
+                            const isApproved = isExplicitBookingConfirmation(combined)
+                                || (typeof ai.classifyConfirmationIntent === 'function'
+                                    && (await ai.classifyConfirmationIntent(combined, 'booking', finalLang)) === 'approve');
+                            if (isApproved) {
+                                const saveRes = await ai.executeTool('crear_reserva', pending, {
+                                    phone,
+                                    lang: finalLang,
+                                    apiService: api,
+                                    sessionService: sess,
+                                    guardrailService: guard,
+                                    reminderService: rem,
+                                    requireBookingConfirmation: false
+                                });
+                                await sess.resetSession(phone);
+
+                                const replyText = saveRes?.success
+                                    ? formatBookingConfirmedReply(finalLang, pending, saveRes)
+                                    : (saveRes?.reason === 'taken' || saveRes?.reason === 'validation_error'
+                                        ? formatBookingUnavailableReply(finalLang, pending, saveRes)
+                                        : msgs.getLocalized(finalLang, 'API_ERROR'));
+
+                                await sess.addHistory(phone, 'assistant', replyText, 'text');
+                                await this._safeSend(wa, from, replyText);
+                                return {
+                                    status: saveRes?.success ? 'booking_confirmed' : 'booking_confirm_failed',
+                                    reply: replyText
+                                };
+                            }
+
+                            // Cliente pediu alteração ou respondeu algo diferente: limpa estado pendente e deixa IA corrigir
+                            await sess.resetSession(phone);
+                        }
+
+                        if (currentSession.step === 'AWAITING_CANCEL_CONFIRMATION' && currentSession.data?.pendingCancel) {
+                            const pendingCancel = currentSession.data.pendingCancel;
+                            const isApproved = isExplicitBookingConfirmation(combined)
+                                || (typeof ai.classifyConfirmationIntent === 'function'
+                                    && (await ai.classifyConfirmationIntent(combined, 'cancel', finalLang)) === 'approve');
+                            if (isApproved) {
+                                const cancelRes = await ai.executeTool('cancelar_cita', pendingCancel, {
+                                    phone,
+                                    lang: finalLang,
+                                    apiService: api,
+                                    sessionService: sess,
+                                    guardrailService: guard,
+                                    reminderService: rem,
+                                    requireCancelConfirmation: false,
+                                    onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa })
+                                });
+                                await sess.resetSession(phone);
+
+                                const replyText = cancelRes?.success
+                                    ? (finalLang === 'pt'
+                                        ? `✅ Agendamento do dia *${pendingCancel.fecha}* às *${pendingCancel.horario}* cancelado com sucesso.`
+                                        : `✅ Cita del *${pendingCancel.fecha}* a las *${pendingCancel.horario}* cancelada con éxito.`)
+                                    : msgs.getLocalized(finalLang, 'CANCEL_ERROR');
+
+                                await sess.addHistory(phone, 'assistant', replyText, 'text');
+                                await this._safeSend(wa, from, replyText);
+                                return {
+                                    status: cancelRes?.success ? 'cancel_confirmed' : 'cancel_confirm_failed',
+                                    reply: replyText
+                                };
+                            }
+
+                            await sess.resetSession(phone);
+                        }
+
+                        const [catalogServices, catalogProfessionals] = await Promise.all([
+                            typeof api.listarServicios === 'function' ? api.listarServicios().catch(() => []) : [],
+                            typeof api.listarProfissionaisDisponiveis === 'function' ? api.listarProfissionaisDisponiveis().catch(() => []) : []
+                        ]);
 
                         const aiResult = await ai.processTurn({
                             phone,
                             text: userTurnText,
+                            storedHistoryText: historyUserText,
                             lang: finalLang,
                             imageContext: batch.images,
+                            catalog: {
+                                services: catalogServices,
+                                professionals: catalogProfessionals
+                            },
                             context: {
                                 apiService: api,
                                 sessionService: sess,
@@ -270,7 +400,9 @@ class FlowController {
                         });
 
                         const replyText = aiResult?.reply || msgs.getLocalized(finalLang, 'FATAL_ERROR');
-                        await sess.addHistory(phone, 'assistant', replyText, 'text');
+                        if (!aiResult?.isTransientError) {
+                            await sess.addHistory(phone, 'assistant', replyText, 'text');
+                        }
                         await this._safeSend(wa, from, replyText);
 
                         return { status: 'replied', provider: aiResult?.provider, reply: replyText };

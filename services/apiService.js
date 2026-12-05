@@ -1,5 +1,5 @@
 const { format, parse, isValid } = require('date-fns');
-require('dotenv').config();
+if (process.env.NODE_ENV !== 'test') require('dotenv').config();
 const telegramAlert = require('./telegramAlert');
 const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
 
@@ -93,20 +93,20 @@ class ApiService {
             return;
         }
         try {
-            console.log('[ApiService] Inicializando conexão com Urutau API...');
+            console.info('[ApiService] Inicializando conexão com Urutau API...');
             const data = await this._fetchWithTimeout(`${this._getBaseUrl()}/info`);
 
             if (data.success) {
                 this.tenantId = data.data.tenant_id;
                 this.headers['X-Tenant-ID'] = this.tenantId;
                 const sucursales = data.data.sucursales;
-                console.log(`[ApiService] Tenant ID conectado: ${this.tenantId}`);
+                console.info(`[ApiService] Tenant ID conectado: ${this.tenantId}`);
 
                 if (sucursales && sucursales.length > 0) {
                     const mainBranch = sucursales.find((s) => s.is_principal) || sucursales[0];
                     this.branchId = mainBranch.id;
                     this.headers['X-Branch-ID'] = String(this.branchId);
-                    console.log(`[ApiService] Branch ID configurado: ${this.branchId} (${mainBranch.nombre})`);
+                    console.info(`[ApiService] Branch ID configurado: ${this.branchId} (${mainBranch.nombre})`);
                 } else {
                     console.warn('[ApiService] AVISO: Nenhuma sucursal disponível para esta API Key.');
                 }

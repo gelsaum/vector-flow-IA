@@ -1,43 +1,71 @@
+const { getBusinessConfig } = require('../services/businessConfig');
+
 const MESSAGES_I18N = {
     es: {
         RATE_LIMIT: '⚠️ Estás enviando demasiados mensajes muy rápido. Por seguridad, espera unos minutos antes de continuar.',
         UNSUPPORTED_MEDIA: '⚠️ Por ahora solo puedo procesar mensajes de texto, notas de voz (audio) e imágenes/fotos.',
         AUDIO_TOO_LONG: '🎤 Para atenderte más rápido, por favor envía audios de hasta 1 minuto o escríbenos tu consulta.',
         TEXT_TOO_LONG: '✍️ Tu mensaje es muy largo. Por favor resúmelo en menos de 600 caracteres.',
-        STRIKE_1: '💈 Soy el asistente virtual de *Studio Ferreira*, exclusivo para citas, horarios y consultas sobre nuestros servicios. ¿En qué horario o servicio te gustaría agendar?',
-        STRIKE_2: '⚠️ Este canal atiende únicamente agendamientos y dudas de *Studio Ferreira*. Si continúas enviando mensajes fuera de tema, la atención automática será suspendida.',
+        get STRIKE_1() {
+            const { name, emoji } = getBusinessConfig();
+            return `${emoji} Soy el asistente virtual de *${name}*, exclusivo para citas, horarios y consultas sobre nuestros servicios. ¿En qué horario o servicio te gustaría agendar?`;
+        },
+        get STRIKE_2() {
+            const { name } = getBusinessConfig();
+            return `⚠️ Este canal atiende únicamente agendamientos y dudas de *${name}*. Si continúas enviando mensajes fuera de tema, la atención automática será suspendida.`;
+        },
         STRIKE_3_BLOCKED: '🚫 Atención automática suspendida temporalmente por uso indebido de este canal.',
         AUDIO_TRANSCRIPTION_FAILED: '🎤 No pude entender bien el audio. ¿Podrías enviarlo de nuevo más claro o escribir tu mensaje?',
         IMAGE_FAILED: '📷 No pude descargar la imagen. ¿Podrías enviarla de nuevo o describirnos lo que buscas?',
         API_ERROR: '⚠️ Tuvimos un inconveniente momentáneo con el sistema de agenda. Por favor, inténtalo de nuevo en unos minutos.',
         CANCEL_ERROR: '❌ Hubo un error al cancelar la cita. Inténtalo de nuevo.',
         FATAL_ERROR: '⚠️ Ocurrió un error temporal en nuestro sistema. Inténtalo de nuevo más tarde.',
-        REMINDER_MSG: (minutes, hora, pro) =>
-            `⏰ *Recordatorio de Cita — Studio Ferreira*\n\n¡Hola! Te recordamos que tienes una cita en aproximadamente ${minutes} minutos (a las *${hora}*) con *${pro}*.\n\n¿Confirmas tu asistencia?\n1. Sí, confirmo\n2. No, cancelar cita`,
-        REMINDER_CONFIRMED: '✅ ¡Excelente! Te esperamos en Studio Ferreira.',
+        REMINDER_MSG: (minutes, hora, pro) => {
+            const { name } = getBusinessConfig();
+            return `⏰ *Recordatorio de Cita — ${name}*\n\n¡Hola! Te recordamos que tienes una cita en aproximadamente ${minutes} minutos (a las *${hora}*) con *${pro}*.\n\n¿Confirmas tu asistencia?\n1. Sí, confirmo\n2. No, cancelar cita`;
+        },
+        get REMINDER_CONFIRMED() {
+            const { name } = getBusinessConfig();
+            return `✅ ¡Excelente! Te esperamos en ${name}.`;
+        },
         REMINDER_CANCELLED: '✅ Entendido. Tu cita ha sido cancelada con éxito para liberar el espacio. ¡Esperamos verte pronto!',
-        WAITLIST_OPEN_SLOT: (fecha, hora, pro) =>
-            `🎉 *¡Buenas noticias de Studio Ferreira!*\nSe acaba de liberar un espacio el *${fecha}* a las *${hora}*${pro ? ` con *${pro}*` : ''}. ¿Te gustaría reservarlo?`
+        WAITLIST_OPEN_SLOT: (fecha, hora, pro) => {
+            const { name } = getBusinessConfig();
+            return `🎉 *¡Buenas noticias de ${name}!*\nSe acaba de liberar un espacio el *${fecha}* a las *${hora}*${pro ? ` con *${pro}*` : ''}. ¿Te gustaría reservarlo?`;
+        }
     },
     pt: {
         RATE_LIMIT: '⚠️ Você está enviando muitas mensagens muito rápido. Por segurança, aguarde alguns minutos antes de continuar.',
         UNSUPPORTED_MEDIA: '⚠️ No momento consigo processar apenas mensagens de texto, áudios de voz e fotos/imagens.',
         AUDIO_TOO_LONG: '🎤 Para agilizar seu atendimento, por favor envie áudios de até 1 minuto ou digite sua mensagem.',
         TEXT_TOO_LONG: '✍️ Sua mensagem está muito longa. Por favor resuma em menos de 600 caracteres.',
-        STRIKE_1: '💈 Sou o assistente virtual do *Studio Ferreira*, exclusivo para agendamentos, horários e dúvidas sobre nossos serviços. Como posso ajudar com seu horário?',
-        STRIKE_2: '⚠️ Este canal atende exclusivamente agendamentos e informações do *Studio Ferreira*. Novas mensagens fora desse tema resultarão no bloqueio automático do atendimento.',
+        get STRIKE_1() {
+            const { name, emoji } = getBusinessConfig();
+            return `${emoji} Sou o assistente virtual de *${name}*, exclusivo para agendamentos, horários e dúvidas sobre nossos serviços. Como posso ajudar com seu horário?`;
+        },
+        get STRIKE_2() {
+            const { name } = getBusinessConfig();
+            return `⚠️ Este canal atende exclusivamente agendamentos e informações de *${name}*. Novas mensagens fora desse tema resultarão no bloqueio automático do atendimento.`;
+        },
         STRIKE_3_BLOCKED: '🚫 Atendimento automático suspenso temporariamente por uso indevido deste canal.',
         AUDIO_TRANSCRIPTION_FAILED: '🎤 Não consegui entender bem o áudio. Você pode enviar novamente ou digitar sua mensagem?',
         IMAGE_FAILED: '📷 Não consegui abrir a imagem. Pode enviar novamente ou descrever o serviço que procura?',
         API_ERROR: '⚠️ Tivemos uma instabilidade momentânea no sistema de agenda. Por favor, tente novamente em alguns instantes.',
         CANCEL_ERROR: '❌ Não foi possível cancelar este agendamento. Tente novamente.',
         FATAL_ERROR: '⚠️ Ocorreu um erro temporário no atendimento. Tente novamente em alguns instantes.',
-        REMINDER_MSG: (minutes, hora, pro) =>
-            `⏰ *Lembrete de Agendamento — Studio Ferreira*\n\nOlá! Lembrando que você tem um horário marcado em cerca de ${minutes} minutos (às *${hora}*) com *${pro}*.\n\nVocê confirma sua presença?\n1. Sim, confirmo\n2. Não, cancelar horário`,
-        REMINDER_CONFIRMED: '✅ Perfeito! Te esperamos no Studio Ferreira.',
+        REMINDER_MSG: (minutes, hora, pro) => {
+            const { name } = getBusinessConfig();
+            return `⏰ *Lembrete de Agendamento — ${name}*\n\nOlá! Lembrando que você tem um horário marcado em cerca de ${minutes} minutos (às *${hora}*) com *${pro}*.\n\nVocê confirma sua presença?\n1. Sim, confirmo\n2. Não, cancelar horário`;
+        },
+        get REMINDER_CONFIRMED() {
+            const { name } = getBusinessConfig();
+            return `✅ Perfeito! Te esperamos em ${name}.`;
+        },
         REMINDER_CANCELLED: '✅ Tudo certo! Seu horário foi cancelado para liberar a vaga. Esperamos te ver em breve!',
-        WAITLIST_OPEN_SLOT: (fecha, hora, pro) =>
-            `🎉 *Boa notícia do Studio Ferreira!*\nAcabou de liberar um horário em *${fecha}* às *${hora}*${pro ? ` com *${pro}*` : ''}. Quer reservar essa vaga?`
+        WAITLIST_OPEN_SLOT: (fecha, hora, pro) => {
+            const { name } = getBusinessConfig();
+            return `🎉 *Boa notícia de ${name}!*\nAcabou de liberar um horário em *${fecha}* às *${hora}*${pro ? ` com *${pro}*` : ''}. Quer reservar essa vaga?`;
+        }
     }
 };
 

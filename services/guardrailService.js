@@ -69,13 +69,17 @@ class GuardrailService {
             /\b(oi|ol[áa]|tudo\s+bem|bom\s+dia|boa\s+tarde|boa\s+noite)\b/g,
             /\b(voc[êe]|quero|gostaria|amanh[ãa]|hor[áa]rio|marcar|remarcar|reagendar)\b/g,
             /\b(obrigad[oa]|pre[çc]o|servi[çc]o|com\s+o|pra\s+mim|meu\s+agendamento|minhas?\s+citas?|tem\s+vaga)\b/g,
-            /\b(n[ãa]o|sim|entendi|beleza|valeu|pode\s+ser)\b/g
+            /\b(n[ãa]o|sim|entendi|beleza|valeu|pode\s+ser)\b/g,
+            /\b(cabelo|servi[çc]os|voc[êe]s|t[êe]m|quanto|custa|hoje|fazer|preciso)\b/g,
+            /\b(dente|dentes|limpeza|avalia[çc][ãa]o|doutor|extra[çc][ãa]o)\b/g
         ];
         const esPatterns = [
             /\b(hola|buenos\s+d[íi]as|buenas\s+tardes|buenas\s+noches)\b/g,
             /\b(quiero|quisiera|ma[ñn]ana|turno|cita|peluquero|barbero|reservar)\b/g,
             /\b(gracias|precio|servicio|disponibilidad|con\s+el|para\s+m[íi]|mis\s+citas|hay\s+lugar)\b/g,
-            /\b(buen[íi]simo|dale|genial|listo|todav[íi]a)\b/g
+            /\b(buen[íi]simo|dale|genial|listo|todav[íi]a)\b/g,
+            /\b(pelo|cabello|cu[áa]nto|cuesta|tienen|servicios|hacerme|hacer|me\s+gustar[íi]a|hoy|a\s+las|necesito)\b/g,
+            /\b(diente|dientes|muela|limpieza|evaluaci[óo]n|doctor|conducto|extracci[óo]n)\b/g
         ];
 
         for (const regex of ptPatterns) {

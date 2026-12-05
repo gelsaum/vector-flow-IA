@@ -1,3 +1,5 @@
+const { getBusinessConfig } = require('./businessConfig');
+
 function escapeHtml(text) {
     return String(text || '')
         .replace(/&/g, '&amp;')
@@ -16,9 +18,10 @@ class TelegramAlert {
     }
 
     getConfig() {
+        const disabled = String(process.env.TELEGRAM_ALERTS_ENABLED || '').toLowerCase() === 'false';
         const token = process.env.TELEGRAM_BOT_TOKEN;
         const chatId = process.env.TELEGRAM_CHAT_ID;
-        return { token, chatId, enabled: Boolean(token && chatId) };
+        return { token, chatId, enabled: !disabled && Boolean(token && chatId) };
     }
 
     async send(tipo, mensagem) {
@@ -32,7 +35,8 @@ class TelegramAlert {
         }
 
         const hora = new Date().toLocaleString('pt-BR', { timeZone: 'America/Asuncion' });
-        const texto = `🚨 <b>ALERTA — Studio Ferreira Bot</b>\n\n` +
+        const { name } = getBusinessConfig();
+        const texto = `🚨 <b>ALERTA — ${escapeHtml(name)} Bot</b>\n\n` +
             `<b>Tipo:</b> ${escapeHtml(tipo)}\n` +
             `<b>Hora:</b> ${escapeHtml(hora)}\n\n` +
             `${escapeHtml(String(mensagem || '').slice(0, 1500))}`;
