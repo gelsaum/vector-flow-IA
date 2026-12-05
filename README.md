@@ -1,32 +1,73 @@
 # VectorFlow Bot
 
-This bot automates appointment scheduling using the Urutau API, Evolution API, and SQLite for session management.
+Bot de atendimento e agendamento pelo WhatsApp em português e espanhol. Recebe mensagens pela Evolution API, usa IA para interpretar texto, áudio e imagens e consulta o Urutau ERP para verificar horários e alterar reservas. O SQLite armazena sessões, histórico e lembretes.
 
-## Prerequisites
+## Requisitos
 
-- Node.js installed
+- Node.js 20.17.0 ou superior e npm. A suíte foi executada com Node.js 24.
+- Uma instância da Evolution API v2 já conectada ao WhatsApp.
+- URL e chave da API de agenda do Urutau.
+- Credenciais de pelo menos um provedor de IA. A disponibilidade de áudio e visão depende dos provedores e modelos configurados.
 
-## How to Run
+## Instalação
 
-1.  **Install Dependencies**:
-    ```bash
-    npm install
-    ```
+Na raiz do repositório, instale as dependências registradas no lockfile.
 
-2.  **Start the Bot**:
-    ```bash
-    npm start
-    ```
-    OR
-    ```bash
-    node index.js
-    ```
+```sh
+npm ci
+```
 
-3.  **Authentication**:
-    - A Chrome browser window will open.
-    - Scan the QR code with your WhatsApp to log in.
+Se ainda não existir um `.env`, copie o [arquivo de exemplo](.env.example). No PowerShell:
 
-## Troubleshooting
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
 
-- If the browser doesn't open, ensure Chrome is installed and the path in `services/whatsappService.js` is correct.
-- If you see license errors, check `services/licenseService.js`.
+Preencha as variáveis de acordo com o ambiente.
+
+| Área | Variáveis | Configuração |
+| --- | --- | --- |
+| Servidor | `HOST`, `PORT`, `WEBHOOK_SECRET` | O exemplo escuta em `127.0.0.1:3007`. Use um segredo longo e aleatório para autenticar o webhook. |
+| Evolution API | `EVOLUTION_API_URL`, `EVOLUTION_API_KEY`, `EVOLUTION_INSTANCE_NAME` | Use a URL e as credenciais da Evolution e o nome exato da instância associada ao WhatsApp. |
+| Urutau ERP | `URUTAU_API_URL`, `URUTAU_API_KEY`, `DEFAULT_SERVICIO_ID` | Informe a URL base da API de agenda e a chave do negócio. Use um ID válido para o serviço padrão. |
+| IA | `AI_PROVIDER` e a chave correspondente | Escolha `gemini`, `openai`, `groq` ou `deepseek` e preencha a respectiva variável `*_API_KEY`. O exemplo lista as variáveis de modelo. |
+| SQLite | `DATABASE_PATH` | Use um caminho gravável e persistente. O exemplo usa `./sessions.sqlite`. |
+| Identidade do negócio | `BUSINESS_NAME`, `BUSINESS_NICHE`, `BUSINESS_EMOJI` | Personalize o nome, o segmento e o emoji das mensagens. |
+| Telegram (opcional) | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Preencha ambos para receber alertas. Use `TELEGRAM_ALERTS_ENABLED=false` para desativá-los. |
+
+As operações de agenda e lembretes usam o fuso `America/Asuncion`. Mantenha as credenciais no `.env` local ou no gerenciador de segredos do ambiente.
+
+## Iniciar e configurar o webhook
+
+1. Inicie o bot com `npm start`.
+2. Na instância da Evolution API, configure o envio do evento `MESSAGES_UPSERT` para a URL completa do bot, por exemplo, `https://bot.exemplo.com/webhook`. Se a configuração oferecer um modo que acrescenta o nome do evento à URL, desative-o para usar a rota fixa `/webhook`.
+3. Garanta que a requisição chegue com o header `X-Webhook-Secret` igual ao `WEBHOOK_SECRET`. O bot também aceita `apikey` como alternativa quando o valor coincide com esse segredo. Se o emissor não permitir configurar o header, use um intermediário que autentique a origem antes de encaminhar a requisição com o segredo.
+4. Se a Evolution rodar em outro ambiente, use uma URL HTTPS alcançável por ela. Para desenvolvimento local, `start-tunnel.bat` abre um túnel ngrok na porta `3007` quando o ngrok está instalado e configurado. Em produção, use um proxy HTTPS reverso.
+5. Envie uma mensagem de teste ao número conectado e confira a resposta no WhatsApp. Você pode pedir horários disponíveis para verificar também a consulta ao ERP.
+
+## Verificação e diagnóstico
+
+```sh
+npm test
+```
+
+A suíte usa bancos SQLite temporários e simula as integrações externas. Para conferir o ambiente em execução:
+
+- **Servidor acessível.** A rota `GET /` confirma que o servidor HTTP responde. Use `GET /readyz` para verificar se o bot está pronto para receber eventos.
+- **Webhook retorna `401`.** Confira se o header de autenticação chega ao bot e se seu valor coincide com `WEBHOOK_SECRET`.
+- **Webhook retorna `503`.** Confira a prontidão do serviço e se o caminho do SQLite está disponível para escrita. Verifique a política de novas tentativas do emissor.
+- **Webhook retorna `200`, mas o bot não responde.** Confira o evento recebido, o nome da instância e os logs do bot. Os eventos aceitos são gravados na fila antes da resposta HTTP. O atendimento acontece em segundo plano.
+- **Falhas na agenda.** Confira a URL, a chave do Urutau e as mensagens de inicialização sobre o tenant e a filial.
+
+## Operar a fila
+
+- Consulte `GET /webhook/metrics` com o mesmo header de autenticação do webhook. A resposta inclui a quantidade pendente (`pending`), a idade em milissegundos da pendência mais antiga (`oldestPendingMs`) e a quantidade de falhas definitivas retidas (`dead`).
+- Mantenha o arquivo do SQLite em armazenamento persistente e execute uma instância do bot por banco. O bot retoma mensagens pendentes após reinícios, agrupa mensagens próximas da mesma conversa e deduplica entregas pelo ID da mensagem e pela instância.
+- Se a fila esgotar as tentativas ou detectar uma falha que exige revisão, consulte o identificador do evento nos logs e, se configurado, no Telegram. O conteúdo de uma falha fica disponível no SQLite por até sete dias. Os identificadores das entregas encerradas são mantidos por 30 dias para deduplicação.
+- Se o resultado de uma alteração no Urutau ficar incerto, confira a agenda antes de repetir a solicitação. O bot registra a operação em `ErpMutations` e exige evidência do resultado no ERP antes de confirmar uma operação que ficou pendente de revisão. Em um reagendamento parcial, a nova reserva pode estar ativa enquanto a antiga ainda aparece no ERP.
+- Uma interrupção entre o envio da resposta ao WhatsApp e o registro de conclusão da fila pode resultar em uma resposta duplicada ao retomar o evento.
+
+## Documentação complementar
+
+- [Integração com a API de agenda do Urutau](GUIA_INTEGRACION_API_AGENDA.md)
+- [Configuração dos alertas pelo Telegram](GUIA_TELEGRAM_ALERTAS.md)

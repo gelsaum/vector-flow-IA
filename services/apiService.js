@@ -2,8 +2,10 @@ const { format, parse, isValid } = require('date-fns');
 if (process.env.NODE_ENV !== 'test') require('dotenv').config();
 const telegramAlert = require('./telegramAlert');
 const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
+const mutationStore = require('./erpMutationStore');
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
+const MUTATION_REVIEW = { success: false, reason: 'needs_review' };
 
 class ApiService {
     constructor() {
@@ -63,7 +65,6 @@ class ApiService {
                 headers: this._getHeaders(options.headers || {}),
                 signal: controller.signal
             });
-            clearTimeout(id);
             if (!response.ok) {
                 const text = await response.text();
                 const err = new Error(`Erro HTTP ${response.status}: ${text}`);
@@ -73,7 +74,6 @@ class ApiService {
             }
             return await response.json();
         } catch (error) {
-            clearTimeout(id);
             if (error.name === 'AbortError') {
                 const timeoutErr = new Error(`Timeout da API após ${this.TIMEOUT_MS}ms`);
                 telegramAlert.send('ERRO API URUTAU', `Timeout ao consultar ${url}`);
@@ -83,6 +83,8 @@ class ApiService {
                 telegramAlert.send('ERRO API URUTAU', `HTTP ${error.status} em ${url}: ${String(error.body || '').slice(0, 250)}`);
             }
             throw error;
+        } finally {
+            clearTimeout(id);
         }
     }
 
@@ -252,32 +254,158 @@ class ApiService {
         }
     }
 
-    async addAppointment(appointmentData) {
-        if (!this.branchId) await this.init();
-        if (!this.branchId) return { success: false, reason: 'unconfigured' };
+    _mutationScope() {
+        return [this._getBaseUrl(), String(this.tenantId || this.headers['X-Tenant-ID'] || ''), String(this.branchId)];
+    }
 
+    _scopedOperation(kind, operationId) {
+        return operationId ? mutationStore.fingerprint([...this._mutationScope(), kind, String(operationId)]) : null;
+    }
+
+    _bookingMutationKey({ phone, apiDate, horaInicio, employeeId, serviceId }) {
+        return mutationStore.fingerprint([...this._mutationScope(), 'create', phone, apiDate, horaInicio.slice(0, 5), employeeId, serviceId]);
+    }
+
+    _cancellationMutationKey(phone, citaId) {
+        return mutationStore.fingerprint([...this._mutationScope(), 'cancel', phone, citaId]);
+    }
+
+    async _resolveBlockedMutation(key, row, reconcile) {
+        if (row?.status === 'done') return { ...row.result, replayed: true };
+        if (!row || (row.status === 'pending' && Date.now() - row.updated_at <= this.TIMEOUT_MS * 2)) {
+            return MUTATION_REVIEW;
+        }
+        try {
+            const result = await reconcile(row.details);
+            if (!result) return MUTATION_REVIEW;
+            await mutationStore.finish(key, row.claim_token, 'done', result);
+            return { ...result, recovered: true };
+        } catch (error) {
+            console.error('[ApiService] Falha ao reconciliar mutação Urutau:', error.message);
+            return MUTATION_REVIEW;
+        }
+    }
+
+    async _executeMutation({ key, kind, operationId, details, send, reconcile }) {
+        const scopedOperation = this._scopedOperation(kind, operationId);
+        let token;
+        try {
+            token = await mutationStore.claim({ key, kind, operationId: scopedOperation, details });
+        } catch (error) {
+            console.error('[ApiService] Falha ao registrar mutação Urutau:', error.message);
+            return MUTATION_REVIEW;
+        }
+        if (!token) {
+            const existingKey = await mutationStore.getOperationKey(kind, scopedOperation);
+            if (existingKey && existingKey !== key) return MUTATION_REVIEW;
+            return this._resolveBlockedMutation(key, await mutationStore.find(key), reconcile);
+        }
+
+        try {
+            const result = await send();
+            if (result.success) {
+                const { data, ...receipt } = result;
+                await mutationStore.finish(key, token, 'done', receipt);
+            } else if (result.reason === 'needs_review') {
+                await mutationStore.finish(key, token, 'review');
+            } else {
+                // A API recusou a operação sem aplicá-la.
+                await mutationStore.clear(key, token);
+            }
+            return result;
+        } catch (error) {
+            console.error('[ApiService] Resultado da mutação Urutau incerto:', error.message);
+            await mutationStore.finish(key, token, 'review').catch(() => {});
+            return MUTATION_REVIEW;
+        }
+    }
+
+    _normalizeBookingMutation(appointmentData) {
         const normalized = this._normalizeDateToApi(appointmentData.Data);
-        if (!normalized) return { success: false, reason: 'invalid_date', message: 'Data inválida' };
-
         const employeeId = this._parsePositiveInt(appointmentData.EmployeeId);
         const serviceId = this._parsePositiveInt(appointmentData.ServicioId || process.env.DEFAULT_SERVICIO_ID || 1);
         const rawTime = String(appointmentData.Horario || '').trim();
-        if (!employeeId || !serviceId || !/^\d{2}:\d{2}(:\d{2})?$/.test(rawTime)) {
+        const phone = formatUrutauPhone(appointmentData.Cliente_Telefone || '');
+        if (!normalized) return { success: false, reason: 'invalid_date', message: 'Data inválida' };
+        if (!employeeId || !serviceId || !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(rawTime) || !phone) {
             return { success: false, reason: 'invalid_params', message: 'Parâmetros de agendamento inválidos' };
         }
+        return {
+            phone,
+            apiDate: normalized.apiDate,
+            horaInicio: rawTime.length === 5 ? `${rawTime}:00` : rawTime,
+            employeeId,
+            serviceId
+        };
+    }
 
-        let timeoutId = null;
+    async hasTrackedAppointment(appointmentData) {
+        if (!this.branchId) return false;
+        const details = this._normalizeBookingMutation(appointmentData);
+        return !details.reason && Boolean(await mutationStore.find(this._bookingMutationKey(details)));
+    }
+
+    async _reconcileBooking({ phone, apiDate, horaInicio, employeeId, serviceId }) {
+        const appointments = await this.listarMinhasCitas(phone, { strict: true });
+        const matching = appointments.filter((cita) =>
+            cita.data === apiDate && cita.horario === horaInicio.slice(0, 5)
+            && Number(cita.profesional_id) === employeeId && Number(cita.servicio_id) === serviceId
+            && this._parsePositiveInt(cita.id_agendamento)
+        );
+        if (matching.length !== 1) return null;
+        return { success: true, id_agendamento: matching[0].id_agendamento, numero_cita: matching[0].numero_cita };
+    }
+
+    async addAppointment(appointmentData, { operationId, allowRebook = true } = {}) {
+        if (!this.branchId) await this.init();
+        if (!this.branchId) return { success: false, reason: 'unconfigured' };
+
+        const details = this._normalizeBookingMutation(appointmentData);
+        if (details.reason) return details;
+        const key = this._bookingMutationKey(details);
         try {
-            const apiDate = normalized.apiDate;
-            const phone = formatUrutauPhone(appointmentData.Cliente_Telefone || '');
+            const scopedOperation = this._scopedOperation('create', operationId);
+            const existingKey = await mutationStore.getOperationKey('create', scopedOperation);
+            if (existingKey && existingKey !== key) return MUTATION_REVIEW;
+            const prior = await mutationStore.find(key);
+            if (prior?.status === 'done' && (!scopedOperation || prior.operation_id !== scopedOperation)) {
+                const activeBooking = await this._reconcileBooking(details);
+                if (activeBooking && Number(activeBooking.id_agendamento) === Number(prior.result.id_agendamento)) {
+                    return { ...prior.result, replayed: true };
+                }
+                if (!allowRebook || activeBooking) return MUTATION_REVIEW;
+                const cancelled = await this._isAppointmentCancelled(
+                    details.phone, prior.result.id_agendamento, details.apiDate
+                );
+                if (!cancelled) return MUTATION_REVIEW;
+                const slots = await this.getAvailableSlots(details.apiDate, details.employeeId, details.serviceId);
+                if (!slots.includes(details.horaInicio.slice(0, 5))) return { success: false, reason: 'taken' };
+                await mutationStore.clear(key, prior.claim_token);
+            }
+            return await this._executeMutation({
+                key,
+                kind: 'create',
+                operationId,
+                details: {},
+                send: () => this._createAppointment(appointmentData, details),
+                reconcile: () => this._reconcileBooking(details)
+            });
+        } catch (error) {
+            console.error('[ApiService] Falha ao verificar agendamento:', error.message);
+            return MUTATION_REVIEW;
+        }
+    }
 
+    async _createAppointment(appointmentData, { apiDate, phone, horaInicio, employeeId, serviceId }) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
+        try {
             const cleanName = String(appointmentData.Cliente_Nome || '').replace(/[\r\n\t]+/g, ' ').trim();
             const nameParts = cleanName.split(/\s+/).filter(Boolean);
             const nombres = nameParts[0] || 'Cliente';
             const apellidos = nameParts.slice(1).join(' ') || 'Cliente';
 
             const nowStr = format(new Date(), 'dd/MM/yyyy HH:mm');
-            const horaInicio = rawTime.length === 5 ? `${rawTime}:00` : rawTime;
             const obsClean = String(appointmentData.Observaciones || '').replace(/[\r\n\t]+/g, ' ').slice(0, 250).trim();
             const obsExtra = obsClean ? ` | ${obsClean}` : '';
 
@@ -295,15 +423,12 @@ class ApiService {
                 observaciones: `Agendado via Bot IA WhatsApp | Tel: ${phone} | Em: ${nowStr}${obsExtra}`
             };
 
-            const controller = new AbortController();
-            timeoutId = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
             const response = await fetch(`${this._getBaseUrl()}/agenda/reserva`, {
                 method: 'POST',
                 headers: this._getHeaders(),
                 body: JSON.stringify(payloadData),
                 signal: controller.signal
             });
-            clearTimeout(timeoutId);
 
             const responseText = await response.text();
             let jsonData = {};
@@ -313,7 +438,8 @@ class ApiService {
                 jsonData = {};
             }
 
-            if (response.status === 409 || jsonData.error?.code === 'SLOT_ALREADY_BOOKED' || jsonData.error === 'SLOT_ALREADY_BOOKED') {
+            if (response.status === 409 || ([400, 422].includes(response.status)
+                && (jsonData.error?.code === 'SLOT_ALREADY_BOOKED' || jsonData.error === 'SLOT_ALREADY_BOOKED'))) {
                 return {
                     success: false,
                     reason: 'taken',
@@ -328,12 +454,12 @@ class ApiService {
                 }
                 return {
                     success: false,
-                    reason: 'error',
+                    reason: [400, 401, 403, 404, 422, 429].includes(response.status) ? 'error' : 'needs_review',
                     message: jsonData.error?.message || `Erro HTTP ${response.status}`
                 };
             }
 
-            if (jsonData.success) {
+            if (jsonData.success && this._parsePositiveInt(jsonData.data?.cita_id)) {
                 return {
                     success: true,
                     id_agendamento: jsonData.data?.cita_id || jsonData.data?.numero_cita,
@@ -342,18 +468,22 @@ class ApiService {
                 };
             }
 
-            return { success: false, reason: 'error', message: jsonData.error?.message || 'Erro desconhecido' };
+            return { ...MUTATION_REVIEW, message: jsonData.error?.message || 'Resposta de agendamento inconclusiva' };
         } catch (error) {
-            if (timeoutId) clearTimeout(timeoutId);
             console.error('[ApiService] Erro em addAppointment:', error.message);
             telegramAlert.send('ERRO AGENDAMENTO', `Falha ao salvar: ${error.message}`);
-            return { success: false, reason: 'error', message: error.message };
+            return { ...MUTATION_REVIEW, message: error.message };
+        } finally {
+            clearTimeout(timeoutId);
         }
     }
 
-    async listarMinhasCitas(phone) {
+    async listarMinhasCitas(phone, { strict = false } = {}) {
         if (!this.branchId) await this.init();
-        if (!this.branchId) return [];
+        if (!this.branchId) {
+            if (strict) throw new Error('API_UNCONFIGURED');
+            return [];
+        }
         try {
             const normPhone = formatUrutauPhone(phone);
             const params = new URLSearchParams({
@@ -365,7 +495,7 @@ class ApiService {
                 `${this._getBaseUrl()}/agenda/reservas?${params}`
             );
 
-            if (jsonData.success && jsonData.data && jsonData.data.citas) {
+            if (jsonData.success === true && Array.isArray(jsonData.data?.citas)) {
                 const allAppointments = [];
                 for (const cita of jsonData.data.citas) {
                     if (cita.estado === 'cancelada') continue;
@@ -379,11 +509,13 @@ class ApiService {
                         servicio_id: cita.servicio?.id || null,
                         status: cita.estado,
                         id_agendamento: cita.cita_id,
+                        numero_cita: cita.numero_cita,
                         cancelable: cita.cancelable
                     });
                 }
                 return allAppointments;
             }
+            if (strict) throw new Error('Resposta de reservas inconclusiva');
             return [];
         } catch (error) {
             console.error('[ApiService] Erro ao listar citas:', error.message);
@@ -431,6 +563,12 @@ class ApiService {
         const safeId = this._parsePositiveInt(citaId);
         if (!safeId) return false;
         if (!this.branchId) await this.init();
+        if (!this.branchId) return false;
+        const result = await this._cancelAppointment(safeId, motivo);
+        return result.success;
+    }
+
+    async _cancelAppointment(safeId, motivo) {
         try {
             const response = await this._fetchWithTimeout(
                 `${this._getBaseUrl()}/agenda/reserva/${safeId}`,
@@ -439,18 +577,56 @@ class ApiService {
                     body: JSON.stringify({ motivo: String(motivo || '').slice(0, 200) })
                 }
             );
-            return Boolean(response && response.success);
+            if (response?.success === true) return { success: true };
+            if (['APPOINTMENT_NOT_FOUND', 'APPOINTMENT_NOT_CANCELABLE', 'CITA_NO_CANCELABLE'].includes(response?.error?.code)) {
+                return { success: false, reason: 'cancel_failed' };
+            }
+            return MUTATION_REVIEW;
         } catch (error) {
             console.error('[ApiService] Erro ao cancelar cita por ID:', error.message);
-            return false;
+            if ([400, 401, 403, 404, 409, 422, 429].includes(error.status)) {
+                return { success: false, reason: 'cancel_failed' };
+            }
+            return MUTATION_REVIEW;
         }
     }
 
-    async cancelarCitaPorIdForPhone(phone, citaId, motivo = 'Cancelado pelo cliente via WhatsApp Bot') {
+    async _isAppointmentCancelled(phone, citaId, fecha) {
+        const safeId = this._parsePositiveInt(citaId);
+        if (!safeId || !this._normalizeDateToApi(fecha)) return false;
+        for (let page = 1; page <= 10; page++) {
+            const params = new URLSearchParams({ fecha, estado: 'cancelada', page: String(page), page_size: '50' });
+            const response = await this._fetchWithTimeout(`${this._getBaseUrl()}/agenda/reporte-diario?${params}`);
+            if (!response?.success || !Array.isArray(response.data?.citas)) return false;
+            const match = response.data.citas.find((cita) =>
+                Number(cita.cita_id) === safeId && cita.estado === 'cancelada'
+                && formatUrutauPhone(cita.cliente?.telefono) === phone
+            );
+            if (match) return true;
+            if (!response.pagination?.has_next) return false;
+        }
+        return false;
+    }
+
+    async cancelarCitaPorIdForPhone(phone, citaId, motivo = 'Cancelado pelo cliente via WhatsApp Bot', { operationId } = {}) {
         const safeId = this._parsePositiveInt(citaId);
         if (!safeId) return { success: false, reason: 'invalid_id' };
+        if (!this.branchId) await this.init();
+        if (!this.branchId) return { success: false, reason: 'unconfigured' };
+        const normalizedPhone = formatUrutauPhone(phone);
+        if (!normalizedPhone) return { success: false, reason: 'invalid_phone' };
 
-        const minhasCitas = await this.listarMinhasCitas(phone);
+        const key = this._cancellationMutationKey(normalizedPhone, safeId);
+        const existingKey = await mutationStore.getOperationKey('cancel', this._scopedOperation('cancel', operationId));
+        if (existingKey && existingKey !== key) return MUTATION_REVIEW;
+        const reconcile = async ({ fecha }) => {
+            if (!await this._isAppointmentCancelled(normalizedPhone, safeId, fecha)) return null;
+            return { success: true, fecha, cita_id: safeId };
+        };
+        const prior = await mutationStore.find(key);
+        if (prior) return this._resolveBlockedMutation(key, prior, reconcile);
+
+        const minhasCitas = await this.listarMinhasCitas(normalizedPhone);
         const owned = minhasCitas.find((c) => Number(c.id_agendamento) === safeId);
         if (!owned) {
             return { success: false, reason: 'forbidden_or_not_found' };
@@ -459,8 +635,17 @@ class ApiService {
             return { success: false, reason: 'not_cancelable' };
         }
 
-        const ok = await this.cancelarCitaPorId(safeId, motivo);
-        return { success: ok, fecha: owned.data, cita_id: safeId };
+        return this._executeMutation({
+            key,
+            kind: 'cancel',
+            operationId,
+            details: { fecha: owned.data },
+            send: async () => {
+                const result = await this._cancelAppointment(safeId, motivo);
+                return { ...result, fecha: owned.data, cita_id: safeId };
+            },
+            reconcile
+        });
     }
 
     async cancelarCita(phone, dateStr, timeStr) {
@@ -480,10 +665,12 @@ class ApiService {
                 return false;
             }
 
-            return await this.cancelarCitaPorId(
+            const result = await this.cancelarCitaPorIdForPhone(
+                phone,
                 citaParaCancelar.id_agendamento,
                 'Cancelado pelo cliente via WhatsApp Bot'
             );
+            return result.success;
         } catch (error) {
             console.error('[ApiService] Erro ao cancelar cita:', error.message);
             return false;
@@ -499,47 +686,152 @@ class ApiService {
         servicioId,
         clienteNome,
         observaciones
-    }) {
+    }, { operationId } = {}) {
         const safeOldId = this._parsePositiveInt(citaIdAntiga);
         if (!safeOldId) {
             return { success: false, stage: 'ownership', reason: 'invalid_id' };
         }
 
-        // Verificar propriedade e cancelabilidade ANTES de criar nova cita
-        const minhasCitas = await this.listarMinhasCitas(phone);
-        const ownedOld = minhasCitas.find((c) => Number(c.id_agendamento) === safeOldId);
-        if (!ownedOld) {
-            return { success: false, stage: 'ownership', reason: 'forbidden_or_not_found' };
-        }
-        if (ownedOld.cancelable === false) {
-            return { success: false, stage: 'ownership', reason: 'not_cancelable' };
-        }
+        if (!this.branchId) await this.init();
+        if (!this.branchId) return { success: false, reason: 'unconfigured' };
+        const normalizedPhone = formatUrutauPhone(phone);
+        if (!normalizedPhone) return { success: false, reason: 'invalid_phone' };
 
-        const created = await this.addAppointment({
+        const newAppointment = {
             Data: nuevaFecha,
             Horario: nuevoHorario,
-            Cliente_Telefone: phone,
-            Cliente_Nome: clienteNome || ownedOld.cliente_nome || 'Cliente',
+            Cliente_Telefone: normalizedPhone,
+            Cliente_Nome: clienteNome || 'Cliente',
             EmployeeId: employeeId,
             ServicioId: servicioId,
             Observaciones: observaciones || `Reagendamento da cita #${safeOldId}`
-        });
+        };
+        const bookingDetails = this._normalizeBookingMutation(newAppointment);
+        if (bookingDetails.reason) return bookingDetails;
+        const destination = this._bookingMutationKey(bookingDetails);
+        const key = mutationStore.fingerprint([...this._mutationScope(), 'reschedule', normalizedPhone, safeOldId]);
+        const scopedOperation = this._scopedOperation('reschedule', operationId);
+        let token;
+        let knownPartial;
+        try {
+            const existingKey = await mutationStore.getOperationKey('reschedule', scopedOperation);
+            if (existingKey && existingKey !== key) return MUTATION_REVIEW;
+            const prior = await mutationStore.find(key);
+            if (prior) {
+                if (prior.details.destination !== destination) return MUTATION_REVIEW;
+                if (prior.status === 'done') {
+                    if (scopedOperation && prior.operation_id === scopedOperation) {
+                        return { ...prior.result, replayed: true };
+                    }
+                    const current = await this._reconcileBooking(bookingDetails);
+                    if (current && Number(current.id_agendamento) === Number(prior.result.id_agendamento)) {
+                        return { ...prior.result, replayed: true };
+                    }
+                    return MUTATION_REVIEW;
+                }
+                if (prior.status === 'review') {
+                    // Reclaim the orchestration only. Each request to the ERP has its own ledger.
+                    token = await mutationStore.reclaim(key, prior.claim_token, 'review');
+                } else if (Date.now() - prior.updated_at > this.TIMEOUT_MS * 8) {
+                    token = await mutationStore.reclaim(key, prior.claim_token, 'pending');
+                }
+                if (!token) return MUTATION_REVIEW;
+                knownPartial = prior.result?.partial ? prior.result : null;
+                if (knownPartial) {
+                    const current = await this._reconcileBooking(bookingDetails);
+                    if (!current || Number(current.id_agendamento) !== Number(knownPartial.id_agendamento)) {
+                        await mutationStore.finish(key, token, 'review', knownPartial);
+                        return MUTATION_REVIEW;
+                    }
+                }
+                return await this._completeReschedule({
+                    normalizedPhone, safeOldId, newAppointment, operationId, key, token,
+                    oldDate: prior.details.oldDate, knownPartial
+                });
+            }
 
+            const minhasCitas = await this.listarMinhasCitas(normalizedPhone);
+            const ownedOld = minhasCitas.find((c) => Number(c.id_agendamento) === safeOldId);
+            if (!ownedOld) return { success: false, stage: 'ownership', reason: 'forbidden_or_not_found' };
+            if (ownedOld.cancelable === false) return { success: false, stage: 'ownership', reason: 'not_cancelable' };
+            if (ownedOld.data === bookingDetails.apiDate && ownedOld.horario === bookingDetails.horaInicio.slice(0, 5)
+                && (!ownedOld.profesional_id || Number(ownedOld.profesional_id) === bookingDetails.employeeId)) {
+                return { success: false, stage: 'ownership', reason: 'same_appointment' };
+            }
+            newAppointment.Cliente_Nome = clienteNome || ownedOld.cliente_nome || 'Cliente';
+
+            token = await mutationStore.claim({
+                key,
+                kind: 'reschedule',
+                operationId: scopedOperation,
+                details: { destination, oldDate: ownedOld.data }
+            });
+            if (!token) return MUTATION_REVIEW;
+            return await this._completeReschedule({
+                normalizedPhone, safeOldId, newAppointment, operationId, key, token, oldDate: ownedOld.data
+            });
+        } catch (error) {
+            console.error('[ApiService] Resultado do reagendamento Urutau incerto:', error.message);
+            if (token) await mutationStore.finish(key, token, 'review', knownPartial).catch(() => {});
+            return MUTATION_REVIEW;
+        }
+    }
+
+    async _completeReschedule({ normalizedPhone, safeOldId, newAppointment, operationId, key, token, oldDate, knownPartial }) {
+        const created = knownPartial
+            ? { success: true, id_agendamento: knownPartial.id_agendamento }
+            : await this.addAppointment(newAppointment, { operationId, allowRebook: false });
         if (!created.success) {
+            if (created.reason === 'needs_review') {
+                await mutationStore.finish(key, token, 'review');
+            } else {
+                await mutationStore.clear(key, token);
+            }
             return { success: false, stage: 'create_new', ...created };
         }
 
-        const cancelled = await this.cancelarCitaPorId(
-            safeOldId,
-            `Reagendado para ${nuevaFecha} ${nuevoHorario} (nova cita #${created.id_agendamento})`
-        );
-
-        return {
+        if (Number(created.id_agendamento) === safeOldId) {
+            await mutationStore.clear(key, token);
+            return { success: false, reason: 'same_appointment', stage: 'create_new' };
+        }
+        let cancelled;
+        try {
+            cancelled = await this.cancelarCitaPorIdForPhone(
+                normalizedPhone,
+                safeOldId,
+                `Reagendado para ${newAppointment.Data} ${newAppointment.Horario} (nova cita #${created.id_agendamento})`,
+                { operationId }
+            );
+            if (cancelled.reason === 'forbidden_or_not_found'
+                && await this._isAppointmentCancelled(normalizedPhone, safeOldId, oldDate)) {
+                cancelled = { success: true };
+            }
+        } catch (error) {
+            console.error('[ApiService] Falha ao cancelar cita antiga no reagendamento:', error.message);
+            cancelled = MUTATION_REVIEW;
+        }
+        if (!cancelled.success) {
+            const result = {
+                success: false,
+                partial: true,
+                stage: 'cancel_old',
+                reason: 'old_not_cancelled',
+                cancellation_reason: cancelled.reason,
+                id_agendamento: created.id_agendamento,
+                old_cancelled: false,
+                old_fecha: oldDate
+            };
+            await mutationStore.finish(key, token, 'review', result);
+            return result;
+        }
+        const result = {
             success: true,
             id_agendamento: created.id_agendamento,
-            old_cancelled: cancelled,
-            old_fecha: ownedOld.data
+            old_cancelled: true,
+            old_fecha: oldDate
         };
+        await mutationStore.finish(key, token, 'done', result);
+        return result;
     }
 }
 

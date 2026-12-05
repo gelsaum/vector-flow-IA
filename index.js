@@ -2,10 +2,14 @@ require('dotenv').config();
 const telegramAlert = require('./services/telegramAlert');
 const whatsapp = require('./services/whatsappService');
 const apiService = require('./services/apiService');
-const webService = require('./services/webService');
+const { WebService } = require('./services/webService');
+const { WebhookInbox } = require('./services/webhookInbox');
 const sessionService = require('./services/sessionService');
 const flowController = require('./controllers/flowController');
 const reminderService = require('./services/reminderService');
+
+const inbox = new WebhookInbox();
+const webService = new WebService({ whatsapp, inbox });
 
 process.on('unhandledRejection', (reason) => {
     console.error('🚫 Alerta: Promessa não tratada caindo na aplicação:', reason);
@@ -21,20 +25,42 @@ process.on('uncaughtException', async (err) => {
     }
 });
 
-(async () => {
+const startup = (async () => {
     console.log('Iniciando sistema VectorFlow (Multimodal AI Architecture)...');
 
     try {
         await sessionService.init();
-        webService.init();
+        await inbox.init();
         await apiService.init();
         await reminderService.init();
-
-        console.log('✅ Webhook WebService + Urutau API + SQLite + Lembretes Conectados.');
-
-        whatsapp.start(flowController.handleMessage.bind(flowController));
+        await whatsapp.start(flowController.handleMessage.bind(flowController));
+        inbox.start(whatsapp.dispatchQueuedMessage.bind(whatsapp));
+        await webService.init();
+        console.log('✅ Webhook, fila SQLite e lembretes iniciados.');
     } catch (e) {
         console.error('Fallo crítico al inicializar módulos:', e);
         process.exit(1);
     }
 })();
+
+let shuttingDown = false;
+async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const deadline = setTimeout(() => process.exit(1), 30_000);
+    try {
+        console.log(`[VectorFlow] Encerrando após ${signal}.`);
+        await startup;
+        await webService.close();
+        await inbox.close();
+        await sessionService.close();
+    } catch (error) {
+        console.error('[VectorFlow] Falha ao encerrar:', error.code || error.name);
+        process.exitCode = 1;
+    } finally {
+        clearTimeout(deadline);
+    }
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

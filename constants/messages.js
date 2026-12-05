@@ -19,6 +19,8 @@ const MESSAGES_I18N = {
         IMAGE_FAILED: '📷 No pude descargar la imagen. ¿Podrías enviarla de nuevo o describirnos lo que buscas?',
         API_ERROR: '⚠️ Tuvimos un inconveniente momentáneo con el sistema de agenda. Por favor, inténtalo de nuevo en unos minutos.',
         CANCEL_ERROR: '❌ Hubo un error al cancelar la cita. Inténtalo de nuevo.',
+        APPOINTMENT_REVIEW: '⚠️ El resultado de este cambio necesita verificación en la agenda. Ponte en contacto con el equipo antes de repetir la solicitud.',
+        CONFIRMATION_RETRY: '⚠️ No pude interpretar tu confirmación. Si quieres continuar con el cambio propuesto, responde «Sí».',
         FATAL_ERROR: '⚠️ Ocurrió un error temporal en nuestro sistema. Inténtalo de nuevo más tarde.',
         REMINDER_MSG: (minutes, hora, pro) => {
             const { name } = getBusinessConfig();
@@ -52,6 +54,8 @@ const MESSAGES_I18N = {
         IMAGE_FAILED: '📷 Não consegui abrir a imagem. Pode enviar novamente ou descrever o serviço que procura?',
         API_ERROR: '⚠️ Tivemos uma instabilidade momentânea no sistema de agenda. Por favor, tente novamente em alguns instantes.',
         CANCEL_ERROR: '❌ Não foi possível cancelar este agendamento. Tente novamente.',
+        APPOINTMENT_REVIEW: '⚠️ O resultado desta alteração precisa ser conferido na agenda. Fale com a equipe antes de repetir a solicitação.',
+        CONFIRMATION_RETRY: '⚠️ Não consegui interpretar sua confirmação. Se quiser prosseguir com a alteração apresentada, responda “Sim”.',
         FATAL_ERROR: '⚠️ Ocorreu um erro temporário no atendimento. Tente novamente em alguns instantes.',
         REMINDER_MSG: (minutes, hora, pro) => {
             const { name } = getBusinessConfig();

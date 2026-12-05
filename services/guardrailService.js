@@ -31,7 +31,7 @@ function normalizeForSecurity(text) {
 
 class GuardrailService {
     constructor() {
-        this.rateWindows = new Map(); // phone -> timestamps[]
+        this.rateWindows = new Map();
     }
 
     resetRateLimits() {
@@ -41,7 +41,7 @@ class GuardrailService {
     _pruneRateWindows(now) {
         if (this.rateWindows.size === 0) return;
         for (const [k, list] of this.rateWindows.entries()) {
-            const active = list.filter((ts) => now - ts < RATE_LIMIT_HOUR_MS);
+            const active = list.filter((entry) => now - entry.timestamp < RATE_LIMIT_HOUR_MS);
             if (active.length === 0) {
                 this.rateWindows.delete(k);
             } else if (active.length !== list.length) {
@@ -111,15 +111,16 @@ class GuardrailService {
         return normalizeForSecurity(text).length <= MAX_TEXT_CHARS;
     }
 
-    _checkRateLimit(phone, now) {
+    _checkRateLimit(phone, now, operationId) {
         if (this.rateWindows.size > 500) {
             this._pruneRateWindows(now);
         }
-        const history = (this.rateWindows.get(phone) || []).filter((ts) => now - ts < RATE_LIMIT_HOUR_MS);
-        history.push(now);
+        const history = (this.rateWindows.get(phone) || []).filter((entry) => now - entry.timestamp < RATE_LIMIT_HOUR_MS);
+        if (operationId && history.some((entry) => entry.operationId === operationId)) return true;
+        history.push({ timestamp: now, operationId });
         this.rateWindows.set(phone, history);
 
-        const lastMinuteCount = history.filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS).length;
+        const lastMinuteCount = history.filter((entry) => now - entry.timestamp < RATE_LIMIT_WINDOW_MS).length;
         return lastMinuteCount <= RATE_LIMIT_MAX_PER_MIN && history.length <= RATE_LIMIT_MAX_PER_HOUR;
     }
 
@@ -168,7 +169,7 @@ class GuardrailService {
             await sessionService.setAgentControl(phone, { mode: 'BOT', paused_until: 0, last_reason: null });
         }
 
-        if (!this._checkRateLimit(phone, now)) {
+        if (!this._checkRateLimit(phone, now, payload.operationId)) {
             const pauseUntil = now + 15 * 60 * 1000;
             await sessionService.setAgentControl(phone, {
                 mode: 'RATE_LIMITED',

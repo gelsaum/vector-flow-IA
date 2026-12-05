@@ -21,18 +21,17 @@ class DebounceService {
             }
         });
         this.phoneLocks.set(phone, cleanup);
-        return next;
+        return cleanup;
     }
 
-    enqueue(phone, item, onFlush) {
-        const delayMs = this.getDelayMs();
-
+    enqueue(phone, item, onFlush, { manualFlush = false } = {}) {
         if (!this.buffers.has(phone)) {
             this.buffers.set(phone, {
                 texts: [],
                 images: [],
-                audioTexts: [],
+                hasAudio: false,
                 meta: {},
+                onFlush,
                 timer: null,
                 resolvers: []
             });
@@ -40,40 +39,47 @@ class DebounceService {
 
         const bucket = this.buffers.get(phone);
         if (item.text) bucket.texts.push(item.text);
-        if (item.audioText) bucket.audioTexts.push(item.audioText);
+        if (item.audioText) {
+            bucket.texts.push(item.audioText);
+            bucket.hasAudio = true;
+        }
         if (item.image) bucket.images.push(item.image);
-        bucket.meta = { ...bucket.meta, ...(item.meta || {}) };
+        const operationId = bucket.meta.operationId || item.meta?.operationId;
+        bucket.meta = { ...bucket.meta, ...item.meta, operationId };
+        bucket.onFlush = onFlush;
 
         if (bucket.timer) {
             clearTimeout(bucket.timer);
+            bucket.timer = null;
         }
 
         return new Promise((resolve, reject) => {
             bucket.resolvers.push({ resolve, reject });
-            bucket.timer = setTimeout(() => {
-                this.buffers.delete(phone);
-                const mergedTexts = [...bucket.texts, ...bucket.audioTexts].filter(Boolean);
-                const payload = {
-                    phone,
-                    combinedText: mergedTexts.join('\n'),
-                    images: bucket.images,
-                    hasAudio: bucket.audioTexts.length > 0,
-                    meta: bucket.meta
-                };
-
-                this.runExclusive(phone, () => onFlush(payload))
-                    .then((result) => {
-                        for (const r of bucket.resolvers) r.resolve(result);
-                    })
-                    .catch((err) => {
-                        for (const r of bucket.resolvers) r.reject(err);
-                    });
-            }, delayMs);
-
-            if (typeof bucket.timer.unref === 'function') {
+            if (!manualFlush) {
+                bucket.timer = setTimeout(() => this.flush(phone), this.getDelayMs());
                 bucket.timer.unref();
             }
         });
+    }
+
+    flush(phone) {
+        const bucket = this.buffers.get(phone);
+        if (!bucket) return;
+
+        this.buffers.delete(phone);
+        clearTimeout(bucket.timer);
+        const payload = {
+            phone,
+            combinedText: bucket.texts.join('\n'),
+            images: bucket.images,
+            hasAudio: bucket.hasAudio,
+            meta: bucket.meta
+        };
+        this.runExclusive(phone, () => bucket.onFlush(payload))
+            .then(
+                (result) => { for (const resolver of bucket.resolvers) resolver.resolve(result); },
+                (error) => { for (const resolver of bucket.resolvers) resolver.reject(error); }
+            );
     }
 
     clearAll() {

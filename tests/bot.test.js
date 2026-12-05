@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const tmpDb = path.join(os.tmpdir(), `vectorflow-test-${Date.now()}.sqlite`);
 process.env.NODE_ENV = 'test';
@@ -30,6 +31,18 @@ const reminderService = require('../services/reminderService');
 const telegramAlert = require('../services/telegramAlert');
 const flowController = require('../controllers/flowController');
 const { getCanonicalPhone, formatWhatsAppJid, getAsuncionDateTimeParts } = require('../services/phoneUtils');
+
+async function eventually(assertion, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+        try {
+            return await assertion();
+        } catch (error) {
+            if (Date.now() >= deadline) throw error;
+            await delay(10);
+        }
+    }
+}
 
 describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
     before(async () => {
@@ -82,6 +95,344 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
             data: { key: { id: '1', fromMe: false, remoteJid: '595981111111@s.whatsapp.net' }, message: { conversation: 'Hola' } }
         });
         assert.equal(captured.length, 0);
+    });
+
+    it('acknowledges authenticated webhook messages after persisting them and deduplicates across restarts', async (t) => {
+        const { WebService } = require('../services/webService');
+        const { WebhookInbox } = require('../services/webhookInbox');
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vectorflow-webhook-http-'));
+        const database = path.join(directory, 'inbox.sqlite');
+        const inbox = new WebhookInbox({ pollMs: 10, coalesceMs: 0 });
+        let web;
+        let reopened;
+        t.after(async () => {
+            if (web?.server.listening) await new Promise((resolve) => web.server.close(resolve));
+            await inbox.close();
+            await reopened?.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        });
+        web = new WebService({ whatsapp: whatsappService, inbox });
+        await inbox.init(database);
+        await new Promise((resolve, reject) => {
+            web.server.once('error', reject);
+            web.server.listen(0, '127.0.0.1', resolve);
+        });
+        const baseUrl = `http://127.0.0.1:${web.server.address().port}`;
+        const auth = { 'x-webhook-secret': process.env.WEBHOOK_SECRET };
+        const payload = {
+            event: 'MESSAGES_UPSERT',
+            instance: process.env.EVOLUTION_INSTANCE_NAME,
+            data: [
+                { key: { id: 'first', fromMe: false, remoteJid: '595981000101@s.whatsapp.net' }, message: { conversation: 'Primer mensaje' } },
+                { key: { id: 'second', fromMe: false, remoteJid: '595981000101@s.whatsapp.net' }, message: { conversation: 'Segundo mensaje' } }
+            ]
+        };
+        const post = (headers = auth, event = payload) => fetch(`${baseUrl}/webhook`, {
+            method: 'POST',
+            headers: { ...headers, 'content-type': 'application/json' },
+            body: JSON.stringify(event)
+        });
+
+        assert.equal((await fetch(`${baseUrl}/readyz`)).status, 503);
+        assert.equal((await post({})).status, 401);
+        assert.equal((await post()).status, 503);
+        assert.equal((await fetch(`${baseUrl}/webhook/metrics`)).status, 401);
+
+        const received = [];
+        let releaseFirst;
+        const firstMessageGate = new Promise((resolve) => { releaseFirst = resolve; });
+        try {
+            inbox.start(async (message) => {
+                received.push(message.body);
+                if (received.length === 1) await firstMessageGate;
+                return { status: 'replied' };
+            });
+            assert.equal((await fetch(`${baseUrl}/readyz`)).status, 200);
+            const malformed = {
+                ...payload,
+                data: [payload.data[0], { ...payload.data[1], key: { ...payload.data[1].key, id: undefined } }]
+            };
+            assert.equal((await post(auth, malformed)).status, 400);
+            assert.equal((await inbox.getMetrics()).pending, 0);
+            const enqueue = inbox.enqueue.bind(inbox);
+            inbox.enqueue = async () => { throw new Error('Simulated SQLite write failure'); };
+            assert.equal((await post()).status, 503);
+            inbox.enqueue = enqueue;
+
+            assert.equal((await post()).status, 200);
+            assert.equal((await post()).status, 200);
+            const metrics = await fetch(`${baseUrl}/webhook/metrics`, { headers: auth });
+            assert.equal(metrics.status, 200);
+            const snapshot = await metrics.json();
+            assert.equal(snapshot.pending, 2);
+            assert.equal(snapshot.dead, 0);
+            assert.ok(Number.isInteger(snapshot.oldestPendingMs) && snapshot.oldestPendingMs >= 0);
+        } finally {
+            releaseFirst();
+        }
+        await eventually(async () => assert.equal((await inbox.getMetrics()).pending, 0));
+        assert.deepEqual(received, ['Primer mensaje', 'Segundo mensaje']);
+
+        await inbox.close();
+        reopened = new WebhookInbox({ pollMs: 10 });
+        await reopened.init(database);
+        await reopened.enqueue(whatsappService.parseWebhook(payload));
+        assert.equal((await reopened.getMetrics()).pending, 0);
+    });
+
+    it('recovers pending webhook messages after reopening SQLite, retries in order, and records exhausted retries', async (t) => {
+        const { WebhookInbox } = require('../services/webhookInbox');
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vectorflow-webhook-worker-'));
+        const database = path.join(directory, 'inbox.sqlite');
+        const beforeRestart = new WebhookInbox({ pollMs: 10, coalesceMs: 0 });
+        const attempts = [];
+        const dead = [];
+        const recovered = new WebhookInbox({
+            pollMs: 10,
+            retryBaseMs: 25,
+            maxAttempts: 2,
+            concurrency: 2,
+            onDead: (entry) => dead.push(entry)
+        });
+        t.after(async () => {
+            await recovered.close();
+            await beforeRestart.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        });
+        const makeEntry = (id, conversation) => ({
+            id,
+            instance: 'restart-test',
+            conversation,
+            message: { body: id, isHumanAttendantReply: false }
+        });
+
+        await beforeRestart.init(database);
+        await beforeRestart.enqueue([
+            makeEntry('first', 'conversation-a'),
+            makeEntry('second', 'conversation-a'),
+            makeEntry('dead', 'conversation-b'),
+            makeEntry('after-dead', 'conversation-b'),
+            makeEntry('abandoned', 'conversation-c')
+        ]);
+        await beforeRestart.db.run(
+            `UPDATE WebhookInbox SET state = 'processing', attempts = 1, claim_owner = 'terminated',
+                 lease_until = ?, batch_id = sequence WHERE message_id = ?`,
+            Date.now() - 1, 'abandoned'
+        );
+        await beforeRestart.close();
+
+        await recovered.init(database);
+        assert.equal((await recovered.getMetrics()).pending, 5);
+        recovered.start(async (message) => {
+            attempts.push([message.body, message.finalAttempt]);
+            if (message.body === 'dead' || (message.body === 'first' && !message.finalAttempt)) {
+                return { status: 'retryable' };
+            }
+            return { status: 'replied' };
+        });
+        await eventually(async () => {
+            const metrics = await recovered.getMetrics();
+            assert.equal(metrics.pending, 0);
+            assert.equal(metrics.dead, 1);
+            assert.equal(dead.length, 1);
+        });
+        assert.deepEqual(attempts.filter(([id]) => ['first', 'second'].includes(id)), [
+            ['first', false], ['first', true], ['second', false]
+        ]);
+        assert.deepEqual(attempts.filter(([id]) => ['dead', 'after-dead'].includes(id)), [
+            ['dead', false], ['dead', true], ['after-dead', false]
+        ]);
+        assert.deepEqual(attempts.filter(([id]) => id === 'abandoned'), [['abandoned', true]]);
+    });
+
+    it('keeps distinct conversation turns separate when processing a backlog', async (t) => {
+        const { WebhookInbox } = require('../services/webhookInbox');
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vectorflow-webhook-window-'));
+        const inbox = new WebhookInbox({ pollMs: 10, coalesceMs: 40 });
+        t.after(async () => {
+            await inbox.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        });
+        await inbox.init(path.join(directory, 'inbox.sqlite'));
+        await inbox.enqueue(['first', 'second', 'later'].map((id) => ({
+            instance: 'window-test',
+            id,
+            conversation: 'same-conversation',
+            message: { body: id }
+        })));
+        const now = Date.now();
+        await inbox.db.run(
+            `UPDATE WebhookInbox SET available_at = ?,
+                 created_at = CASE WHEN message_id = 'later' THEN ? ELSE ? END`,
+            now - 1, now - 100, now - 200
+        );
+        const staged = [];
+        const turns = [];
+        inbox.start((message) => new Promise((resolve) => {
+            staged.push({ body: message.body, resolve });
+            message.onBuffered(() => {
+                const currentTurn = staged.splice(0);
+                turns.push(currentTurn.map(({ body }) => body));
+                for (const item of currentTurn) item.resolve({ status: 'replied' });
+            });
+        }));
+        await eventually(async () => assert.equal((await inbox.getMetrics()).pending, 0));
+        assert.deepEqual(turns, [['first', 'second'], ['later']]);
+    });
+
+    it('retries a buffered FlowController turn with the same operation ID and without duplicate history or replies', async (t) => {
+        const { WebhookInbox } = require('../services/webhookInbox');
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vectorflow-webhook-flow-'));
+        const database = path.join(directory, 'inbox.sqlite');
+        const inbox = new WebhookInbox({ pollMs: 10, coalesceMs: 0, retryBaseMs: 25 });
+        t.after(async () => {
+            await inbox.close();
+            fs.rmSync(directory, { recursive: true, force: true });
+        });
+        const phone = '595981000105';
+        const operationId = JSON.stringify(['flow-test', 'first-part']);
+        const observed = [];
+        const sent = [];
+        const api = {
+            listarServicios: async () => [],
+            listarProfissionaisDisponiveis: async () => []
+        };
+        const adapters = {
+            sessionService,
+            debounceService,
+            guardrailService,
+            apiService: api,
+            whatsapp: { sendText: async (_to, text) => { sent.push(text); return { sent: true }; } },
+            aiService: {
+                processTurn: async ({ text, context }) => {
+                    observed.push({ text, operationId: context.operationId, previousReplies: sent.length });
+                    return observed.length === 1
+                        ? { isTransientError: true }
+                        : { reply: 'Temos horários disponíveis.', provider: 'test' };
+                }
+            }
+        };
+        const histories = [];
+        await inbox.init(database);
+        await inbox.enqueue([
+            {
+                instance: 'flow-test',
+                id: 'first-part',
+                conversation: phone,
+                message: { from: `${phone}@s.whatsapp.net`, body: 'Oi, quero marcar', isGroupMsg: false }
+            },
+            {
+                instance: 'flow-test',
+                id: 'second-part',
+                conversation: phone,
+                message: { from: `${phone}@s.whatsapp.net`, body: 'um horário amanhã', isGroupMsg: false }
+            }
+        ]);
+        inbox.start(async (message) => {
+            const result = await flowController.handleMessage(message, adapters);
+            if (message.operationId === operationId) {
+                const history = await sessionService.getRecentHistory(phone, 10);
+                histories.push({ status: result.status, count: history.length });
+            }
+            return result;
+        });
+        await eventually(async () => assert.equal((await inbox.getMetrics()).pending, 0));
+        assert.equal((await inbox.getMetrics()).dead, 0);
+        assert.deepEqual(histories, [{ status: 'retryable', count: 0 }, { status: 'replied', count: 2 }]);
+        assert.deepEqual(observed, Array.from({ length: 2 }, () => ({
+            text: 'Oi, quero marcar\num horário amanhã',
+            operationId,
+            previousReplies: 0
+        })));
+        assert.deepEqual(sent, ['Temos horários disponíveis.']);
+        const history = await sessionService.getRecentHistory(phone, 10);
+        assert.equal(history.filter((row) => row.role === 'user').length, 1);
+        assert.equal(history.filter((row) => row.role === 'assistant').length, 1);
+    });
+
+    it('marks an uncertain WhatsApp reply as permanent without sending a second reply', async () => {
+        const phone = '595981000106';
+        const attempts = [];
+        const result = await flowController.handleMessage({
+            from: `${phone}@s.whatsapp.net`,
+            body: 'Oi, quais são os horários?',
+            isGroupMsg: false,
+            reliableDelivery: true,
+            operationId: 'uncertain-outbound',
+            onBuffered: (flush) => flush()
+        }, {
+            sessionService,
+            debounceService,
+            guardrailService,
+            apiService: {
+                listarServicios: async () => [],
+                listarProfissionaisDisponiveis: async () => []
+            },
+            aiService: { processTurn: async () => ({ reply: 'Temos horários disponíveis.', provider: 'test' }) },
+            whatsapp: { sendText: async (_to, text) => { attempts.push(text); return null; } }
+        });
+        assert.equal(result.status, 'permanent_error');
+        assert.deepEqual(attempts, ['Temos horários disponíveis.']);
+    });
+
+    it('preserves pending confirmations when the available providers cannot classify the reply', async () => {
+        const cases = [
+            {
+                phone: '595981000108',
+                action: 'booking',
+                step: 'AWAITING_BOOKING_CONFIRMATION',
+                data: { pendingBooking: { fecha: '2099-12-31', hora_inicio: '16:00', profesional_id: 1, servicio_id: 2 } }
+            },
+            {
+                phone: '595981000109',
+                action: 'cancel',
+                step: 'AWAITING_CANCEL_CONFIRMATION',
+                data: { pendingCancel: { cita_id: 1409, fecha: '2099-12-31', horario: '16:00' } }
+            }
+        ];
+        for (const { phone, action, step, data } of cases) {
+            await sessionService.saveSession(phone, { step, data });
+            const sent = [];
+            const classifications = [];
+            let mutationCalls = 0;
+            const overrides = {
+                sessionService,
+                debounceService,
+                guardrailService,
+                aiService: {
+                    classifyConfirmationIntent: async (_text, kind, _lang, options) => {
+                        classifications.push({ kind, reportUnavailable: options.reportUnavailable });
+                        return 'unavailable';
+                    },
+                    executeTool: async () => { mutationCalls++; return { success: true }; }
+                },
+                whatsapp: { sendText: async (_to, text) => { sent.push(text); return { sent: true }; } }
+            };
+            const message = {
+                from: `${phone}@s.whatsapp.net`,
+                body: 'Eu gostaria de seguir com isso',
+                reliableDelivery: true,
+                operationId: `pending-${action}`,
+                onBuffered: (flush) => flush()
+            };
+            const retry = await flowController.handleMessage(message, overrides);
+            assert.equal(retry.status, 'retryable');
+            assert.deepEqual(sent, []);
+            assert.equal((await sessionService.getSession(phone)).step, step);
+
+            const exhausted = await flowController.handleMessage({ ...message, finalAttempt: true }, overrides);
+            assert.equal(exhausted.status, 'permanent_error');
+            assert.deepEqual(sent, [exhausted.reply]);
+            assert.match(exhausted.reply, /(?:responda “Sim”|responde «Sí»)/);
+            const session = await sessionService.getSession(phone);
+            assert.equal(session.step, step);
+            assert.deepEqual(session.data, data);
+            assert.equal(mutationCalls, 0);
+            assert.deepEqual(classifications, [
+                { kind: action, reportUnavailable: true },
+                { kind: action, reportUnavailable: true }
+            ]);
+        }
     });
 
     it('blocks oversized audio (>60s), oversized text (>600 chars), stickers silently, and rate-limits flood', async () => {
@@ -1227,5 +1578,537 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
             if (origDsKey === undefined) delete process.env.DEEPSEEK_API_KEY; else process.env.DEEPSEEK_API_KEY = origDsKey;
             if (origDsModel === undefined) delete process.env.DEEPSEEK_MODEL; else process.env.DEEPSEEK_MODEL = origDsModel;
         }
+    });
+
+    it('telegramAlert honors custom cooldownKey and cooldownMs without breaking 2-arg cooldown', async () => {
+        const originalFetch = global.fetch;
+        const origToken = process.env.TELEGRAM_BOT_TOKEN;
+        const origChat = process.env.TELEGRAM_CHAT_ID;
+        const origEnabled = process.env.TELEGRAM_ALERTS_ENABLED;
+
+        process.env.TELEGRAM_BOT_TOKEN = '12345:fake-tg-token';
+        process.env.TELEGRAM_CHAT_ID = '99999';
+        delete process.env.TELEGRAM_ALERTS_ENABLED;
+
+        let sentCount = 0;
+        global.fetch = async () => {
+            sentCount++;
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        try {
+            // Two different cooldownKeys for same tipo both succeed immediately
+            assert.equal(await telegramAlert.send('ERRO AO CANCELAR', 'msg1', { cooldownKey: 'k1', cooldownMs: 60000 }), true);
+            assert.equal(await telegramAlert.send('ERRO AO CANCELAR', 'msg2', { cooldownKey: 'k2', cooldownMs: 60000 }), true);
+            // Same cooldownKey within cooldownMs is suppressed
+            assert.equal(await telegramAlert.send('ERRO AO CANCELAR', 'msg3', { cooldownKey: 'k1', cooldownMs: 60000 }), false);
+            // cooldownMs = 0 bypasses cooldown
+            assert.equal(await telegramAlert.send('ERRO AO CANCELAR', 'msg4', { cooldownKey: 'k1', cooldownMs: 0 }), true);
+            // Default 2-arg call uses tipo as cooldownKey
+            assert.equal(await telegramAlert.send('ERRO PADRAO', 'm1'), true);
+            assert.equal(await telegramAlert.send('ERRO PADRAO', 'm2'), false);
+            assert.equal(sentCount, 4);
+        } finally {
+            global.fetch = originalFetch;
+            process.env.TELEGRAM_BOT_TOKEN = origToken;
+            process.env.TELEGRAM_CHAT_ID = origChat;
+            if (origEnabled === undefined) delete process.env.TELEGRAM_ALERTS_ENABLED; else process.env.TELEGRAM_ALERTS_ENABLED = origEnabled;
+        }
+    });
+
+    it('recognizes Urutau appointment IDs and alerts only on cancellation lookup or API failures', async () => {
+        const phone = '595981000091';
+        const alerts = [];
+        const mockTg = {
+            send: async (tipo, msg, opts) => {
+                alerts.push({ tipo, msg, opts });
+                return true;
+            }
+        };
+
+        const apiService = {
+            listarMinhasCitas: async () => [{ id_agendamento: 55, data: '2099-12-15', horario: '15:30', funcionario_nome: 'Fernanda' }]
+        };
+
+        const confirmationContext = {
+            phone,
+            lang: 'es',
+            apiService,
+            sessionService,
+            guardrailService,
+            reminderService: { cancelTimer: () => {} },
+            telegramAlert: mockTg,
+            requireCancelConfirmation: true
+        };
+        const pending = await aiService.executeTool('cancelar_cita', { cita_id: 55 }, confirmationContext);
+        assert.equal(pending.pending_confirmation, true);
+        assert.equal(pending.cancelled, false);
+        assert.equal(pending.summary.cita_id, 55);
+        assert.equal((await sessionService.getSession(phone)).step, 'AWAITING_CANCEL_CONFIRMATION');
+        assert.deepEqual(alerts, []);
+
+        const resMismatch = await aiService.executeTool('cancelar_cita', { cita_id: 56 }, confirmationContext);
+        assert.equal(resMismatch.success, false);
+        assert.equal(resMismatch.reason, 'forbidden_or_not_found');
+        assert.equal(alerts.length, 1);
+        assert.equal(alerts[0].tipo, 'ERRO AO CANCELAR');
+        assert.match(alerts[0].msg, /595981000091/);
+        assert.match(alerts[0].msg, /cita_id=56/);
+        assert.match(alerts[0].msg, /forbidden_or_not_found/);
+
+        const resFail = await aiService.executeTool('cancelar_cita', { cita_id: 77 }, {
+            phone,
+            lang: 'pt',
+            apiService: { cancelarCitaPorIdForPhone: async () => ({ success: false, reason: 'not_cancelable' }) },
+            sessionService,
+            guardrailService,
+            reminderService: { cancelTimer: () => {} },
+            telegramAlert: mockTg,
+            requireCancelConfirmation: false
+        });
+        assert.equal(resFail.success, false);
+        assert.equal(alerts.length, 2);
+        assert.equal(alerts[1].tipo, 'ERRO AO CANCELAR');
+        assert.match(alerts[1].msg, /not_cancelable/);
+    });
+
+    it('reconciles an ambiguous booking before a retry and creates it only once', async (t) => {
+        const originalFetch = global.fetch;
+        const originalTenant = apiService.tenantId;
+        const originalBranch = apiService.branchId;
+        t.after(() => {
+            global.fetch = originalFetch;
+            apiService.tenantId = originalTenant;
+            apiService.branchId = originalBranch;
+        });
+        apiService.tenantId = 'test-tenant';
+        apiService.branchId = 1;
+        const appointment = {
+            Cliente_Telefone: '595981000102',
+            Cliente_Nome: 'Ana Souza',
+            Data: '2099-12-30',
+            Horario: '13:45',
+            EmployeeId: 12,
+            ServicioId: 7
+        };
+        let reservationVisible = false;
+        let postAttempts = 0;
+        let reads = 0;
+        global.fetch = async (input, options = {}) => {
+            const url = new URL(input);
+            if (url.pathname.endsWith('/agenda/reserva') && options.method === 'POST') {
+                postAttempts++;
+                throw new Error('Simulated network loss after write');
+            }
+            if (url.pathname.endsWith('/agenda/reservas')) {
+                reads++;
+                return Response.json({
+                    success: true,
+                    data: {
+                        cliente: { telefono: `+${appointment.Cliente_Telefone}` },
+                        citas: [{
+                            cita_id: 1402,
+                            fecha: appointment.Data,
+                            hora_inicio: '13:45:00',
+                            estado: 'pendiente',
+                            profesional: { id: appointment.EmployeeId },
+                            servicio: { id: reservationVisible ? appointment.ServicioId : 99 }
+                        }]
+                    }
+                });
+            }
+            throw new Error(`Unexpected request: ${options.method || 'GET'} ${url.pathname}`);
+        };
+
+        const initial = await apiService.addAppointment(appointment, { operationId: 'create-lost-response' });
+        assert.equal(initial.success, false);
+        assert.equal(initial.reason, 'needs_review');
+        await sessionService.close();
+        await sessionService.init(tmpDb);
+        const blocked = await apiService.addAppointment(appointment, { operationId: 'create-repeat-message' });
+        assert.equal(blocked.reason, 'needs_review');
+        assert.equal(postAttempts, 1);
+        assert.ok(reads > 0);
+
+        reservationVisible = true;
+        const recovered = await apiService.addAppointment(appointment, { operationId: 'create-lost-response' });
+        assert.equal(recovered.success, true);
+        assert.equal(recovered.recovered, true);
+        assert.equal(recovered.id_agendamento, 1402);
+        assert.equal(postAttempts, 1);
+    });
+
+    it('requires an explicit cancelled result to reconcile a lost cancellation response', async (t) => {
+        const originalFetch = global.fetch;
+        const originalBranch = apiService.branchId;
+        t.after(() => {
+            global.fetch = originalFetch;
+            apiService.branchId = originalBranch;
+        });
+        apiService.branchId = 1;
+        const phone = '595981000103';
+        const booking = {
+            cita_id: 1403,
+            fecha: '2099-12-31',
+            hora_inicio: '14:45:00',
+            estado: 'pendiente',
+            cancelable: true,
+            cliente: { telefono: `+${phone}` },
+            profesional: { id: 12 },
+            servicio: { id: 7 }
+        };
+        let deleteAttempts = 0;
+        let cancellationVisible = false;
+        global.fetch = async (input, options = {}) => {
+            const url = new URL(input);
+            if (url.pathname.endsWith('/agenda/reserva/1403') && options.method === 'DELETE') {
+                deleteAttempts++;
+                throw new Error('Simulated network loss after cancellation');
+            }
+            if (url.pathname.endsWith('/agenda/reservas')) {
+                return Response.json({ success: true, data: { citas: deleteAttempts ? [] : [booking] } });
+            }
+            if (url.pathname.endsWith('/agenda/reporte-diario')) {
+                return Response.json({
+                    success: true,
+                    pagination: { has_next: false },
+                    data: {
+                        fecha: booking.fecha,
+                        citas: cancellationVisible ? [{ ...booking, estado: 'cancelada' }] : []
+                    }
+                });
+            }
+            throw new Error(`Unexpected request: ${options.method || 'GET'} ${url.pathname}`);
+        };
+
+        const options = { operationId: 'cancel-lost-response' };
+        const initial = await apiService.cancelarCitaPorIdForPhone(phone, booking.cita_id, 'Teste', options);
+        assert.equal(initial.reason, 'needs_review');
+        const absentFromReport = await apiService.cancelarCitaPorIdForPhone(phone, booking.cita_id, 'Teste', options);
+        assert.equal(absentFromReport.reason, 'needs_review');
+        assert.equal(deleteAttempts, 1);
+
+        cancellationVisible = true;
+        const recovered = await apiService.cancelarCitaPorIdForPhone(phone, booking.cita_id, 'Teste', options);
+        assert.equal(recovered.success, true);
+        assert.equal(recovered.cita_id, booking.cita_id);
+        assert.equal(deleteAttempts, 1);
+    });
+
+    it('resumes a partial reschedule without creating another booking or repeating the old cancellation', async (t) => {
+        const originalFetch = global.fetch;
+        const originalBranch = apiService.branchId;
+        t.after(() => {
+            global.fetch = originalFetch;
+            apiService.branchId = originalBranch;
+        });
+        apiService.branchId = 1;
+        const args = {
+            phone: '595981000107',
+            citaIdAntiga: 1407,
+            nuevaFecha: '2099-12-31',
+            nuevoHorario: '16:30',
+            employeeId: 12,
+            servicioId: 7,
+            clienteNome: 'Ana Souza'
+        };
+        const oldBooking = {
+            cita_id: args.citaIdAntiga,
+            fecha: '2099-12-30',
+            hora_inicio: '10:30:00',
+            estado: 'pendiente',
+            cancelable: true,
+            cliente: { telefono: `+${args.phone}` },
+            profesional: { id: args.employeeId },
+            servicio: { id: args.servicioId }
+        };
+        const replacement = {
+            ...oldBooking,
+            cita_id: 1408,
+            fecha: args.nuevaFecha,
+            hora_inicio: '16:30:00'
+        };
+        let creates = 0;
+        let cancels = 0;
+        let cancellationVisible = false;
+        global.fetch = async (input, options = {}) => {
+            const url = new URL(input);
+            if (url.pathname.endsWith('/agenda/reserva') && options.method === 'POST') {
+                creates++;
+                return Response.json({ success: true, data: { cita_id: replacement.cita_id } }, { status: 201 });
+            }
+            if (url.pathname.endsWith('/agenda/reserva/1407') && options.method === 'DELETE') {
+                cancels++;
+                throw new Error('Simulated network loss after cancellation');
+            }
+            if (url.pathname.endsWith('/agenda/reservas')) {
+                const citas = cancellationVisible ? [] : [oldBooking];
+                if (creates) citas.push(replacement);
+                return Response.json({ success: true, data: { citas } });
+            }
+            if (url.pathname.endsWith('/agenda/reporte-diario')) {
+                return Response.json({
+                    success: true,
+                    pagination: { has_next: false },
+                    data: {
+                        fecha: oldBooking.fecha,
+                        citas: cancellationVisible ? [{ ...oldBooking, estado: 'cancelada' }] : []
+                    }
+                });
+            }
+            throw new Error(`Unexpected request: ${options.method || 'GET'} ${url.pathname}`);
+        };
+
+        const initial = await apiService.reagendarCita(args, { operationId: 'reschedule-original' });
+        assert.equal(initial.partial, true);
+        assert.equal(initial.old_cancelled, false);
+        assert.equal(initial.id_agendamento, replacement.cita_id);
+
+        cancellationVisible = true;
+        const recovered = await apiService.reagendarCita(args, { operationId: 'reschedule-repeated' });
+        assert.equal(recovered.success, true);
+        assert.equal(recovered.old_cancelled, true);
+        assert.equal(recovered.id_agendamento, replacement.cita_id);
+        assert.equal(creates, 1);
+        assert.equal(cancels, 1);
+    });
+
+    it('notifies Telegram with ERRO AO AGENDAR on API failure but stays silent on slot taken', async () => {
+        const phone = '595981000092';
+        const alerts = [];
+        const mockTg = {
+            send: async (tipo, msg) => {
+                alerts.push({ tipo, msg });
+                return true;
+            }
+        };
+        const baseApi = {
+            listarServicios: async () => [{ id: 2, nombre: 'Corte de Pelo', duracion: 45, precio: 0 }],
+            listarProfissionaisDisponiveis: async () => [{ id: 1, name: 'Fernanda' }],
+            getAvailableSlots: async () => ['14:00']
+        };
+
+        // Slot taken -> should NOT alert Telegram
+        const takenRes = await aiService.executeTool('crear_reserva', {
+            cliente_nome: 'Gelson',
+            profesional_id: 1,
+            servicio_id: 2,
+            fecha: '2099-12-27',
+            hora_inicio: '14:00'
+        }, {
+            phone,
+            lang: 'pt',
+            apiService: { ...baseApi, addAppointment: async () => ({ success: false, reason: 'taken', message: 'Ocupado' }) },
+            sessionService,
+            guardrailService,
+            reminderService: { scheduleReminder: async () => {} },
+            telegramAlert: mockTg,
+            requireBookingConfirmation: false
+        });
+        assert.equal(takenRes.success, false);
+        assert.equal(alerts.length, 0);
+
+        // API error -> SHOULD alert Telegram
+        const errRes = await aiService.executeTool('crear_reserva', {
+            cliente_nome: 'Gelson',
+            profesional_id: 1,
+            servicio_id: 2,
+            fecha: '2099-12-27',
+            hora_inicio: '14:00'
+        }, {
+            phone,
+            lang: 'pt',
+            apiService: { ...baseApi, addAppointment: async () => ({ success: false, reason: 'error', message: 'HTTP 500 Urutau' }) },
+            sessionService,
+            guardrailService,
+            reminderService: { scheduleReminder: async () => {} },
+            telegramAlert: mockTg,
+            requireBookingConfirmation: false
+        });
+        assert.equal(errRes.success, false);
+        assert.equal(alerts.length, 1);
+        assert.equal(alerts[0].tipo, 'ERRO AO AGENDAR');
+        assert.match(alerts[0].msg, /HTTP 500 Urutau/);
+    });
+
+    it('alerts on rescheduling failures and preserves the old reminder when the old appointment remains active', async () => {
+        const phone = '595981000093';
+        const alerts = [];
+        const mockTg = {
+            send: async (tipo, msg) => {
+                alerts.push({ tipo, msg });
+                return true;
+            }
+        };
+        const baseApi = {
+            listarServicios: async () => [{ id: 2, nombre: 'Corte de Pelo', duracion: 45, precio: 0 }],
+            listarProfissionaisDisponiveis: async () => [{ id: 1, name: 'Fernanda' }],
+            getAvailableSlots: async () => ['15:00']
+        };
+
+        const args = {
+            cita_id_antiga: 10,
+            nueva_fecha: '2099-12-28',
+            nuevo_horario: '15:00',
+            profesional_id: 1,
+            servicio_id: 2,
+            cliente_nome: 'Gelson'
+        };
+        const cancelledTimers = [];
+        const newReminders = [];
+        const freedDates = [];
+        const context = {
+            phone,
+            lang: 'pt',
+            sessionService,
+            guardrailService,
+            reminderService: {
+                cancelTimer: (id) => cancelledTimers.push(id),
+                scheduleReminder: async (id) => newReminders.push(id)
+            },
+            telegramAlert: mockTg,
+            onSlotFreed: async (date) => freedDates.push(date)
+        };
+        await sessionService.addReminder(args.cita_id_antiga, phone, Date.now() + 60000, '15:00', 'Fernanda', args.nueva_fecha);
+        await aiService.executeTool('reagendar_cita', args, {
+            ...context,
+            apiService: { ...baseApi, reagendarCita: async () => ({ success: false, stage: 'create_new', reason: 'error', message: 'Timeout' }) }
+        });
+
+        const partial = await aiService.executeTool('reagendar_cita', args, {
+            ...context,
+            apiService: { ...baseApi, reagendarCita: async () => ({ success: true, id_agendamento: 99, old_cancelled: false, old_fecha: '2099-12-27' }) }
+        });
+
+        assert.equal(partial.old_cancelled, false);
+        assert.deepEqual(cancelledTimers, []);
+        assert.deepEqual(newReminders, [99]);
+        assert.deepEqual(freedDates, []);
+        assert.ok((await sessionService.getReminders()).some((reminder) => Number(reminder.id_agendamento) === args.cita_id_antiga));
+        assert.equal(alerts.length, 2);
+        assert.equal(alerts[0].tipo, 'ERRO AO REAGENDAR');
+        assert.match(alerts[0].msg, /Timeout/);
+        assert.equal(alerts[1].tipo, 'ERRO AO REAGENDAR');
+        assert.match(alerts[1].msg, /old_not_cancelled/);
+    });
+
+    it('tells the customer a reschedule was partial even when the AI fails after the new booking', async (t) => {
+        const originalFetch = global.fetch;
+        const originalProvider = process.env.AI_PROVIDER;
+        const originalGeminiKey = process.env.GEMINI_API_KEY;
+        t.after(() => {
+            global.fetch = originalFetch;
+            process.env.AI_PROVIDER = originalProvider;
+            if (originalGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+            else process.env.GEMINI_API_KEY = originalGeminiKey;
+        });
+        process.env.AI_PROVIDER = 'gemini';
+        process.env.GEMINI_API_KEY = 'fake-gemini-key';
+        const args = {
+            cita_id_antiga: 1404,
+            nueva_fecha: '2099-12-28',
+            nuevo_horario: '16:00',
+            profesional_id: 1,
+            servicio_id: 2,
+            cliente_nome: 'Ana Souza'
+        };
+        let requests = 0;
+        let mutations = 0;
+        global.fetch = async () => {
+            requests++;
+            if (requests > 1) return new Response('Temporary AI failure', { status: 503 });
+            return Response.json({
+                candidates: [{
+                    content: {
+                        role: 'model',
+                        parts: [{ functionCall: { name: 'reagendar_cita', args } }]
+                    }
+                }]
+            });
+        };
+
+        const result = await aiService.processTurn({
+            phone: '595981000104',
+            text: 'Pode reagendar para as 16h do dia 28',
+            lang: 'pt',
+            context: {
+                apiService: {
+                    listarServicios: async () => [{ id: 2, nombre: 'Corte de Pelo', duracion: 45, precio: 0 }],
+                    listarProfissionaisDisponiveis: async () => [{ id: 1, name: 'Fernanda' }],
+                    getAvailableSlots: async () => ['16:00'],
+                    reagendarCita: async () => {
+                        mutations++;
+                        return {
+                            success: false,
+                            partial: true,
+                            reason: 'old_not_cancelled',
+                            old_cancelled: false,
+                            id_agendamento: 1405,
+                            old_fecha: '2099-12-27'
+                        };
+                    }
+                },
+                sessionService,
+                guardrailService,
+                reminderService: { scheduleReminder: async () => {} },
+                telegramAlert: { send: async () => true }
+            }
+        });
+        assert.equal(mutations, 1);
+        assert.match(result.reply, /(?:antig.|anterior|original)/i);
+        assert.match(result.reply, /(?:não foi cancelad.|continua|permanece)/i);
+        assert.doesNotMatch(result.reply, /reagendad. com sucesso/i);
+    });
+
+    it('flowController sends Telegram alerts on reminder cancellation failure and unexpected AI turn exceptions', async () => {
+        const phone = '595981000094';
+        const alerts = [];
+        const mockTg = {
+            send: async (tipo, msg) => {
+                alerts.push({ tipo, msg });
+                return true;
+            }
+        };
+        const fakeWa = { sendText: async () => ({ sent: true }) };
+
+        // 1. Reminder cancellation failure
+        await sessionService.saveSession(phone, {
+            step: 'AWAITING_REMINDER_REPLY',
+            data: { cancelCitaId: 404, cancelFecha: '2099-12-29' }
+        });
+        await flowController.handleMessage(
+            { from: `${phone}@s.whatsapp.net`, body: '2', isGroupMsg: false },
+            {
+                sessionService,
+                whatsapp: fakeWa,
+                apiService: { cancelarCitaPorIdForPhone: async () => ({ success: false, reason: 'forbidden_or_not_found' }) },
+                guardrailService,
+                debounceService,
+                aiService,
+                reminderService: { cancelTimer: () => {} },
+                telegramAlert: mockTg
+            }
+        );
+
+        // 2. Unexpected exception in AI turn
+        await flowController.handleMessage(
+            { from: `${phone}@s.whatsapp.net`, body: 'ola quiero cita', isGroupMsg: false },
+            {
+                sessionService,
+                whatsapp: fakeWa,
+                apiService: { listarServicios: async () => [], listarProfissionaisDisponiveis: async () => [] },
+                guardrailService,
+                debounceService,
+                aiService: { processTurn: async () => { throw new Error('Crash simulado no turno'); } },
+                reminderService: { cancelTimer: () => {} },
+                telegramAlert: mockTg
+            }
+        );
+
+        assert.equal(alerts.length, 2);
+        assert.equal(alerts[0].tipo, 'ERRO AO CANCELAR');
+        assert.match(alerts[0].msg, /cancelar_via_lembrete/);
+        assert.equal(alerts[1].tipo, 'ERRO NO ATENDIMENTO');
+        assert.match(alerts[1].msg, /Crash simulado no turno/);
     });
 });

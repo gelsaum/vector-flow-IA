@@ -2,6 +2,7 @@ const defaultApiService = require('./apiService');
 const defaultSessionService = require('./sessionService');
 const defaultGuardrailService = require('./guardrailService');
 const defaultReminderService = require('./reminderService');
+const defaultTelegramAlert = require('./telegramAlert');
 const msgs = require('../constants/messages');
 const { getAsuncionDateTimeParts } = require('./phoneUtils');
 const { getBusinessConfig } = require('./businessConfig');
@@ -225,7 +226,7 @@ REGRAS ESTRITAS:
         return dateStr.trim() >= today;
     }
 
-    async _validateBookingParams({ fecha, hora, cliente_nome, profesional_id, servicio_id }, apiService) {
+    async _validateBookingParams({ fecha, hora, cliente_nome, profesional_id, servicio_id }, apiService, recoveryPhone) {
         if (!this._isValidFutureOrTodayDate(fecha)) {
             return { ok: false, error: 'Fecha inválida o en el pasado. Use formato YYYY-MM-DD >= hoy.' };
         }
@@ -270,6 +271,16 @@ REGRAS ESTRITAS:
             };
         }
 
+        if (recoveryPhone && await apiService.hasTrackedAppointment?.({
+            Data: fecha,
+            Horario: hhmm,
+            Cliente_Telefone: recoveryPhone,
+            EmployeeId: proId,
+            ServicioId: svcId
+        })) {
+            return { ok: true, proId, svcId, hhmm, cleanName };
+        }
+
         const availableSlots = await apiService.getAvailableSlots(fecha, proId, svcId);
         if (!Array.isArray(availableSlots) || availableSlots.length === 0) {
             return {
@@ -287,11 +298,27 @@ REGRAS ESTRITAS:
         return { ok: true, proId, svcId, hhmm, cleanName };
     }
 
+    async _notifyUserActionError(telegramAlert, tipo, { phone, action, reason, detail, summary } = {}) {
+        if (!telegramAlert || typeof telegramAlert.send !== 'function') return;
+        const lines = [
+            `Cliente: ${phone || 'N/A'}`,
+            `Ação: ${action || 'N/A'}`,
+            `Motivo: ${reason || 'error'}`,
+            `Detalhe: ${detail || 'Sem detalhes'}`
+        ];
+        if (summary) lines.push(`Dados: ${summary}`);
+        const cooldownKey = `${tipo}:${phone || 'unknown'}:${reason || 'error'}`;
+        await Promise.resolve().then(() =>
+            telegramAlert.send(tipo, lines.join('\n'), { cooldownKey, cooldownMs: 30 * 1000 })
+        ).catch(() => {});
+    }
+
     async executeTool(name, args = {}, context = {}) {
         const apiService = context.apiService || defaultApiService;
         const sessionService = context.sessionService || defaultSessionService;
         const guardrailService = context.guardrailService || defaultGuardrailService;
         const reminderService = context.reminderService || defaultReminderService;
+        const telegramAlert = context.telegramAlert || defaultTelegramAlert;
         const onSlotFreed = context.onSlotFreed;
         const { phone, lang = 'es', rawUserText = '' } = context;
 
@@ -332,9 +359,18 @@ REGRAS ESTRITAS:
                         cliente_nome: args.cliente_nome,
                         profesional_id: args.profesional_id,
                         servicio_id: args.servicio_id
-                    }, apiService);
+                    }, apiService, context.requireBookingConfirmation ? null : phone);
                     if (!check.ok) {
                         console.warn(`[AiService] Validação crear_reserva rejeitada: ${check.error}`);
+                        if (!context.requireBookingConfirmation) {
+                            await this._notifyUserActionError(telegramAlert, 'ERRO AO AGENDAR', {
+                                phone,
+                                action: 'crear_reserva',
+                                reason: 'validation_error',
+                                detail: check.error,
+                                summary: `data=${args.fecha} hora=${args.hora_inicio} pro=${args.profesional_id} svc=${args.servicio_id}`
+                            });
+                        }
                         return { success: false, reason: 'validation_error', message: check.error };
                     }
 
@@ -360,7 +396,7 @@ REGRAS ESTRITAS:
                         await sessionService.saveSession(phone, {
                             step: 'AWAITING_BOOKING_CONFIRMATION',
                             data: { pendingBooking }
-                        });
+                        }, { strict: Boolean(context.operationId) });
                         return {
                             status: 'pending_confirmation',
                             pending_confirmation: true,
@@ -378,17 +414,30 @@ REGRAS ESTRITAS:
                         EmployeeId: check.proId,
                         ServicioId: check.svcId,
                         Observaciones: observaciones
-                    });
+                    }, { operationId: context.operationId });
 
-                    if (res.success) {
-                        const existing = await sessionService.getCustomer(phone);
-                        await sessionService.upsertCustomer(phone, {
-                            full_name: check.cleanName,
-                            preferred_lang: lang,
-                            preferred_pro_id: check.proId,
-                            preferred_service_id: check.svcId,
-                            total_appointments: (existing?.total_appointments || 0) + 1
+                    if (!res.success && res.reason !== 'taken') {
+                        await this._notifyUserActionError(telegramAlert, 'ERRO AO AGENDAR', {
+                            phone,
+                            action: 'crear_reserva',
+                            reason: res.reason || 'error',
+                            detail: res.message || 'Falha ao salvar agendamento na API Urutau.',
+                            summary: `data=${args.fecha} hora=${check.hhmm} pro=${check.proId} svc=${check.svcId}`
                         });
+                    }
+                    if (res.success) {
+                        try {
+                            const existing = await sessionService.getCustomer(phone);
+                            await sessionService.upsertCustomer(phone, {
+                                full_name: check.cleanName,
+                                preferred_lang: lang,
+                                preferred_pro_id: check.proId,
+                                preferred_service_id: check.svcId,
+                                total_appointments: (existing?.total_appointments || 0) + (res.replayed ? 0 : 1)
+                            });
+                        } catch (err) {
+                            console.error('[AiService] Erro ao atualizar dados após agendamento:', err.message);
+                        }
 
                         try {
                             await reminderService.scheduleReminder(
@@ -409,12 +458,36 @@ REGRAS ESTRITAS:
                     if (context.requireCancelConfirmation) {
                         const safeCitaId = Number(args.cita_id);
                         if (!Number.isInteger(safeCitaId) || safeCitaId <= 0) {
+                            await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
+                                phone,
+                                action: 'cancelar_cita',
+                                reason: 'invalid_id',
+                                detail: 'ID de cita inválido.',
+                                summary: `cita_id=${args.cita_id}`
+                            });
                             return { success: false, reason: 'invalid_id', message: 'ID de cita inválido.' };
                         }
                         const citas = await apiService.listarMinhasCitas(phone);
-                        const match = (citas || []).find((c) => Number(c.cita_id) === safeCitaId);
+                        const match = (citas || []).find((c) => Number(c.id_agendamento ?? c.cita_id) === safeCitaId);
                         if (!match) {
+                            await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
+                                phone,
+                                action: 'cancelar_cita',
+                                reason: 'forbidden_or_not_found',
+                                detail: 'Cita no encontrada para este cliente (etapa de confirmação).',
+                                summary: `cita_id=${safeCitaId}`
+                            });
                             return { success: false, reason: 'forbidden_or_not_found', message: 'Cita no encontrada para este cliente.' };
+                        }
+                        if (match.cancelable === false) {
+                            await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
+                                phone,
+                                action: 'cancelar_cita',
+                                reason: 'not_cancelable',
+                                detail: 'Esta cita no se puede cancelar.',
+                                summary: `cita_id=${safeCitaId}`
+                            });
+                            return { success: false, reason: 'not_cancelable', message: 'Esta cita no se puede cancelar.' };
                         }
                         const pendingCancel = {
                             cita_id: safeCitaId,
@@ -426,7 +499,7 @@ REGRAS ESTRITAS:
                         await sessionService.saveSession(phone, {
                             step: 'AWAITING_CANCEL_CONFIRMATION',
                             data: { pendingCancel }
-                        });
+                        }, { strict: Boolean(context.operationId) });
                         return {
                             status: 'pending_confirmation',
                             pending_confirmation: true,
@@ -439,9 +512,18 @@ REGRAS ESTRITAS:
                     const res = await apiService.cancelarCitaPorIdForPhone(
                         phone,
                         args.cita_id,
-                        motivo
+                        motivo,
+                        { operationId: context.operationId }
                     );
-                    if (res.success) {
+                    if (!res.success) {
+                        await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
+                            phone,
+                            action: 'cancelar_cita',
+                            reason: res.reason || 'cancel_failed',
+                            detail: res.message || 'Falha ao cancelar cita na API Urutau.',
+                            summary: `cita_id=${args.cita_id}`
+                        });
+                    } else {
                         try {
                             reminderService.cancelTimer(args.cita_id);
                             await sessionService.deleteReminder(args.cita_id);
@@ -461,7 +543,7 @@ REGRAS ESTRITAS:
                         cliente_nome: args.cliente_nome,
                         profesional_id: args.profesional_id,
                         servicio_id: args.servicio_id
-                    }, apiService);
+                    }, apiService, phone);
                     if (!check.ok) {
                         console.warn(`[AiService] Validação reagendar_cita rejeitada: ${check.error}`);
                         return { success: false, reason: 'validation_error', message: check.error };
@@ -475,11 +557,31 @@ REGRAS ESTRITAS:
                         employeeId: check.proId,
                         servicioId: check.svcId,
                         clienteNome: check.cleanName
-                    });
-                    if (res.success) {
+                    }, { operationId: context.operationId });
+                    const partial = res.partial === true || (res.success && res.old_cancelled === false);
+                    if (partial) {
+                        await this._notifyUserActionError(telegramAlert, 'ERRO AO REAGENDAR', {
+                            phone,
+                            action: 'reagendar_cita',
+                            reason: 'old_not_cancelled',
+                            detail: `Nova cita #${res.id_agendamento} criada. Cancelamento da antiga #${args.cita_id_antiga} não confirmado.`,
+                            summary: `antiga=${args.cita_id_antiga} nova=${res.id_agendamento}`
+                        });
+                    } else if (!res.success && res.reason !== 'taken') {
+                        await this._notifyUserActionError(telegramAlert, 'ERRO AO REAGENDAR', {
+                            phone,
+                            action: 'reagendar_cita',
+                            reason: res.reason || res.stage || 'error',
+                            detail: res.message || 'Falha ao reagendar cita.',
+                            summary: `antiga=${args.cita_id_antiga} nova=${args.nueva_fecha} ${check.hhmm}`
+                        });
+                    }
+                    if (res.success || partial) {
                         try {
-                            reminderService.cancelTimer(args.cita_id_antiga);
-                            await sessionService.deleteReminder(args.cita_id_antiga);
+                            if (res.old_cancelled === true) {
+                                reminderService.cancelTimer(args.cita_id_antiga);
+                                await sessionService.deleteReminder(args.cita_id_antiga);
+                            }
                             const pros = await apiService.listarProfissionaisDisponiveis();
                             const proName = pros.find((p) => Number(p.id) === check.proId)?.name || 'Profissional';
                             await reminderService.scheduleReminder(
@@ -496,7 +598,7 @@ REGRAS ESTRITAS:
                             console.error('[AiService] Erro ao atualizar lembrete no reagendamento:', err.message);
                         }
                     }
-                    return res;
+                    return partial ? { ...res, success: false, partial: true, reason: 'old_not_cancelled' } : res;
                 }
                 case 'entrar_lista_espera': {
                     if (!this._isValidFutureOrTodayDate(args.desired_date)) {
@@ -533,6 +635,18 @@ REGRAS ESTRITAS:
             }
         } catch (err) {
             console.error(`[AiService] Erro na tool ${name}:`, err.message);
+            const alertTypeMap = {
+                crear_reserva: 'ERRO AO AGENDAR',
+                cancelar_cita: 'ERRO AO CANCELAR',
+                reagendar_cita: 'ERRO AO REAGENDAR'
+            };
+            await this._notifyUserActionError(telegramAlert, alertTypeMap[name] || 'ERRO NA AÇÃO DO USUÁRIO', {
+                phone,
+                action: name,
+                reason: 'exception',
+                detail: err.message || 'API_ERROR'
+            });
+            if (context.operationId && MUTATING_TOOLS.has(name)) throw err;
             return { error: err.message || 'API_ERROR' };
         }
     }
@@ -547,7 +661,7 @@ REGRAS ESTRITAS:
         return /^(1|s|si|sim|yes|ok|okay|dale|claro|confirmo|confirmar|correto|correcto|perfeito|perfecto|tudo certo|todo bien|esta bien|esta correcto|pode confirmar|pode salvar|pode agendar|pode marcar|puedes confirmar|puedes agendar|si confirmo|sim confirmo|sim pode confirmar|sim tudo certo|si todo correcto|si esta bien|si por favor|sim por favor|si porfavor)$/.test(norm);
     }
 
-    async classifyConfirmationIntent(text, actionType = 'booking', lang = 'es') {
+    async classifyConfirmationIntent(text, actionType = 'booking', lang = 'es', { reportUnavailable = false } = {}) {
         const cleaned = String(text || '').replace(/^\[(?:Áudio|Audio) transcrito\]:\s*/i, '').trim();
         if (!cleaned) return 'unclear';
         if (this._isExplicitConfirmationText(cleaned)) return 'approve';
@@ -562,6 +676,7 @@ Rules:
 Customer language hint: ${lang}`;
 
         const validDecisions = new Set(['approve', 'reject_or_change', 'unclear']);
+        let hadProviderError = false;
         for (const provider of this._resolveProviderChain()) {
             const model = this._getModelsForProvider(provider)[0];
             if (!model) continue;
@@ -613,11 +728,13 @@ Customer language hint: ${lang}`;
                 if (validDecisions.has(parsed?.decision)) {
                     return parsed.decision;
                 }
+                hadProviderError = true;
             } catch (err) {
+                hadProviderError = true;
                 console.warn(`[AiService] Falha ao classificar confirmação (${provider}):`, err.message);
             }
         }
-        return 'unclear';
+        return reportUnavailable && hadProviderError ? 'unavailable' : 'unclear';
     }
 
     _assistantRecentlyAskedConfirmation(priorHistory) {
@@ -630,6 +747,28 @@ Customer language hint: ${lang}`;
         const last = completedMutations[completedMutations.length - 1];
         if (!last) return null;
         const isPt = lang === 'pt';
+        if (last.result?.partial === true) {
+            const when = `${last.args.nueva_fecha} ${last.args.nuevo_horario}`;
+            return isPt
+                ? `A nova reserva foi criada para ${when}. O cancelamento da anterior ainda precisa ser verificado. A reserva anterior pode continuar ativa.`
+                : `La nueva cita quedó reservada para ${when}. Falta verificar la cancelación de la anterior. La cita anterior puede seguir activa.`;
+        }
+        if (last.result?.reason === 'needs_review') {
+            return isPt
+                ? 'O resultado dessa alteração na agenda ficou pendente de verificação. Confira seus agendamentos ou fale com a equipe antes de repetir o pedido.'
+                : 'El resultado de este cambio quedó pendiente de verificación. Consulta tus citas o habla con el equipo antes de repetir la solicitud.';
+        }
+        if (last.result?.pending_confirmation) {
+            const summary = last.result.summary;
+            if (last.name === 'cancelar_cita') {
+                const details = [summary.fecha, summary.horario, summary.profesional_nome].filter(Boolean).join(' · ');
+                return isPt ? `Você confirma o cancelamento deste agendamento? ${details}`
+                    : `¿Confirmas la cancelación de esta cita? ${details}`;
+            }
+            const details = [summary.cliente_nome, summary.servicio_nome, summary.profesional_nome, summary.fecha,
+                summary.hora_inicio, summary.observaciones].filter(Boolean).join(' · ');
+            return isPt ? `Você confirma este agendamento? ${details}` : `¿Confirmas esta cita? ${details}`;
+        }
         if (last.name === 'cancelar_cita') {
             return isPt
                 ? '✅ Seu agendamento foi cancelado com sucesso!'
@@ -686,6 +825,10 @@ Customer language hint: ${lang}`;
                     const reply = (provider === 'openai' || provider === 'groq' || provider === 'deepseek')
                         ? await this._runOpenAiLoop(provider, systemPrompt, priorHistory, userContent, toolContext, model)
                         : await this._runGeminiLoop(systemPrompt, priorHistory, userContent, toolContext, model);
+                    const lastMutation = completedMutations[completedMutations.length - 1];
+                    if (lastMutation?.result.partial === true || lastMutation?.result.reason === 'needs_review') {
+                        return { reply: this._formatCompletedMutationReply(completedMutations, lang), provider, model };
+                    }
                     if (reply) return { reply: this.formatForWhatsApp(reply), provider, model };
                 } catch (err) {
                     hadProviderError = true;
@@ -706,6 +849,10 @@ Customer language hint: ${lang}`;
                 reply: this._formatCompletedMutationReply(completedMutations, lang),
                 provider: 'mutation_confirmed'
             };
+        }
+
+        if (hadProviderError && context.deferTransientFallback) {
+            return { provider: 'fallback', isTransientError: true };
         }
 
         const fallbackReply = await this._fallbackProcess(text, toolContext, {
@@ -841,7 +988,8 @@ Customer language hint: ${lang}`;
             return { error: 'Máximo de 1 mutação por turno atingido.' };
         }
         const result = await this.executeTool(name, args, toolContext);
-        if (result?.success === true) {
+        if (result?.success === true || result?.partial === true
+            || result?.pending_confirmation === true || result?.reason === 'needs_review') {
             state.mutationsUsed++;
             if (Array.isArray(toolContext?.completedMutations)) {
                 toolContext.completedMutations.push({ name, args, result });

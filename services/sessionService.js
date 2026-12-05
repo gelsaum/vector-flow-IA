@@ -20,9 +20,9 @@ class SessionService {
                     driver: sqlite3.Database
                 });
 
-                // Configurações avançadas de alta disponibilidade para SQLite em Node.js
+                // O registro de operações do ERP precisa sobreviver a uma queda após o envio.
                 await this.db.exec('PRAGMA journal_mode = WAL;');
-                await this.db.exec('PRAGMA synchronous = NORMAL;');
+                await this.db.exec('PRAGMA synchronous = FULL;');
                 await this.db.exec('PRAGMA busy_timeout = 5000;');
 
                 await this.db.exec(`
@@ -154,7 +154,7 @@ class SessionService {
         }
     }
 
-    async getSession(from) {
+    async getSession(from, { strict = false } = {}) {
         if (!this.db) await this.init();
 
         const now = Date.now();
@@ -200,12 +200,13 @@ class SessionService {
 
         } catch (error) {
             console.error(`[SessionService Error] Falha de leitura/escrita ao recuperar sessão para ${from}:`, error);
+            if (strict) throw error;
             // Retorna Fallback: mesmo com falha no banco o bot segue para responder a mensagem
             return { step: 'START', data: {}, lastActivity: now }; 
         }
     }
 
-    async saveSession(from, sessionData) {
+    async saveSession(from, sessionData, { strict = false } = {}) {
         const now = sessionData.lastActivity || Date.now();
         try {
             if (!this.db) await this.init();
@@ -220,10 +221,11 @@ class SessionService {
             );
         } catch (error) {
             console.error(`[SessionService Error] Falha ao salvar sessão para ${from}:`, error);
+            if (strict) throw error;
         }
     }
 
-    async resetSession(from) {
+    async resetSession(from, { strict = false } = {}) {
         const now = Date.now();
         try {
             if (!this.db) await this.init();
@@ -238,6 +240,7 @@ class SessionService {
             );
         } catch (error) {
             console.error(`[SessionService Error] Falha ao resetar sessão para ${from}:`, error);
+            if (strict) throw error;
         }
     }
 

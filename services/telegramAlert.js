@@ -24,13 +24,15 @@ class TelegramAlert {
         return { token, chatId, enabled: !disabled && Boolean(token && chatId) };
     }
 
-    async send(tipo, mensagem) {
+    async send(tipo, mensagem, options = {}) {
         const { token, chatId, enabled } = this.getConfig();
         if (!enabled) return false;
 
         const now = Date.now();
-        const lastSent = this.lastAlert.get(tipo);
-        if (lastSent && (now - lastSent) < this.COOLDOWN_MS) {
+        const cooldownKey = options.cooldownKey || tipo;
+        const cooldownMs = Number.isFinite(options.cooldownMs) ? options.cooldownMs : this.COOLDOWN_MS;
+        const lastSent = this.lastAlert.get(cooldownKey);
+        if (cooldownMs > 0 && lastSent && (now - lastSent) < cooldownMs) {
             return false;
         }
 
@@ -56,7 +58,9 @@ class TelegramAlert {
             });
 
             if (response.ok) {
-                this.lastAlert.set(tipo, now);
+                if (cooldownMs > 0) {
+                    this.lastAlert.set(cooldownKey, now);
+                }
                 return true;
             }
             const errBody = await response.text().catch(() => '');

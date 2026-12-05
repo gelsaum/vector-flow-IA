@@ -1,15 +1,15 @@
 const express = require('express');
 const http = require('http');
 const crypto = require('crypto');
+const defaultWhatsapp = require('./whatsappService');
+const { InvalidWebhookMessageError } = defaultWhatsapp;
 
 class WebService {
-    constructor() {
+    constructor({ whatsapp = defaultWhatsapp, inbox = null } = {}) {
         this.app = express();
         this.app.disable('x-powered-by');
-
-        const bodyLimit = process.env.WEBHOOK_BODY_LIMIT || '10mb';
-        this.app.use(express.json({ limit: bodyLimit }));
-        this.app.use(express.urlencoded({ limit: bodyLimit, extended: true }));
+        this.whatsapp = whatsapp;
+        this.inbox = inbox;
 
         this.server = http.createServer(this.app);
         this.port = Number(process.env.PORT || 3000);
@@ -29,75 +29,95 @@ class WebService {
         return a.length === b.length && crypto.timingSafeEqual(a, b);
     }
 
+    requireWebhookAuth(req, res, next) {
+        if (!this.verifyWebhookAuth(req)) return res.status(401).send('Unauthorized');
+        return next();
+    }
+
     setupRoutes() {
+        const requireAuth = this.requireWebhookAuth.bind(this);
+        const limit = process.env.WEBHOOK_BODY_LIMIT || '10mb';
+
         this.app.get('/', (req, res) => {
             res.send('Bot Activo y escuchando webhooks para Evolution API.');
         });
 
-        this.app.post('/webhook', (req, res) => {
-            if (!this.verifyWebhookAuth(req)) {
-                return res.status(401).send('Unauthorized');
+        this.app.get('/readyz', async (req, res) => {
+            if (!this.inbox?.isReady() || !process.env.WEBHOOK_SECRET) {
+                return res.status(503).json({ ready: false });
             }
+            try {
+                await this.inbox.checkStorage();
+                return res.json({ ready: true });
+            } catch {
+                return res.status(503).json({ ready: false });
+            }
+        });
 
+        this.app.get('/webhook/metrics', requireAuth, async (req, res) => {
+            if (!this.inbox?.isReady()) return res.status(503).json({ ready: false });
+            try {
+                return res.json(await this.inbox.getMetrics());
+            } catch {
+                return res.status(503).json({ ready: false });
+            }
+        });
+
+        this.app.post('/webhook', requireAuth, express.json({ limit }), express.urlencoded({
+            limit, extended: true
+        }), async (req, res) => {
             if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
                 return res.status(400).send('Invalid payload');
             }
-
-            // Respondemos rápido para evitar timeouts en Evolution API
-            res.status(200).send('OK');
-
-            const event = req.body.event || req.body.type || 'desconhecido';
-            let sender = req.body.data?.key?.remoteJid || '';
-            if (!sender && Array.isArray(req.body.data) && req.body.data[0]?.key?.remoteJid) {
-                sender = req.body.data[0].key.remoteJid;
-            } else if (!sender && req.body.data?.messages?.[0]?.key?.remoteJid) {
-                sender = req.body.data.messages[0].key.remoteJid;
-            }
-
-            console.log('==================================');
-            console.log(`📥 WEBHOOK RECEBIDO: ${event} | Remetente: ${sender || 'N/A'}`);
-            console.log('==================================\n');
+            if (!this.inbox?.isReady()) return res.status(503).send('Webhook inbox unavailable');
 
             try {
-                const whatsapp = require('./whatsappService');
-                whatsapp.handleEvolutionWebhook(req.body);
+                const entries = this.whatsapp.parseWebhook(req.body);
+                await this.inbox.enqueue(entries);
+                return res.status(200).send('OK');
             } catch (error) {
-                console.error('Error procesando webhook:', error);
+                if (error instanceof InvalidWebhookMessageError) return res.status(400).send('Invalid message identity');
+                console.error('[WebService] Falha ao persistir webhook:', error.code || error.name);
+                return res.status(503).send('Webhook inbox unavailable');
             }
         });
     }
 
     init() {
-        this.server.on('error', (e) => {
-            if (e.code === 'EADDRINUSE') {
-                if (process.env.NODE_ENV === 'production') {
-                    console.error(`Erro fatal: Porta ${this.port} já está em uso.`);
-                    process.exit(1);
+        return new Promise((resolve, reject) => {
+            const listen = () => this.server.listen(this.port, this.host);
+            const onError = (error) => {
+                if (error.code === 'EADDRINUSE' && process.env.NODE_ENV !== 'production') {
+                    console.log(`Porta ${this.port} em uso, tentando próxima...`);
+                    this.port++;
+                    listen();
+                    return;
                 }
-                console.log(`Porta ${this.port} em uso, tentando próxima...`);
-                this.port++;
-                this.server.listen(this.port, this.host);
-            } else {
-                console.error('Erro no servidor web:', e);
-            }
-        });
-
-        this.server.listen(this.port, this.host, async () => {
+                this.server.off('listening', onListening);
+                this.server.off('error', onError);
+                reject(error);
+            };
+            const onListening = () => {
+                this.server.off('error', onError);
+                this.server.on('error', (error) => console.error('[WebService] Falha no servidor:', error.code || error.name));
+                this.port = this.server.address().port;
+                resolve();
+            };
+            this.server.once('listening', onListening);
+            this.server.on('error', onError);
+            listen();
+        }).then(() => {
             console.log(`🚀 Servidor Web iniciado em http://${this.host}:${this.port}`);
+            this.getNgrokUrl().then((ngrokUrl) => {
+                if (ngrokUrl) console.log(`Webhook público: ${ngrokUrl}/webhook`);
+            }).catch((error) => console.error('[WebService] Falha ao consultar túnel:', error.code || error.name));
+        });
+    }
 
-            const ngrokUrl = await this.getNgrokUrl();
-            if (ngrokUrl) {
-                console.log('===================================================');
-                console.log('🌍 🎉 PUBLIC WEBHOOK URL (Configura esto en Evolution):');
-                console.log(`    ${ngrokUrl}/webhook`);
-                console.log('===================================================');
-            } else {
-                console.log('===================================================');
-                console.log('👉 No se detectó ngrok.');
-                console.log('Si configuras en un VPS, usa tu proxy HTTPS reverso hacia:');
-                console.log(`    http://${this.host}:${this.port}/webhook`);
-                console.log('===================================================');
-            }
+    async close() {
+        if (!this.server.listening) return;
+        await new Promise((resolve, reject) => {
+            this.server.close((error) => error ? reject(error) : resolve());
         });
     }
 
@@ -126,3 +146,4 @@ class WebService {
 }
 
 module.exports = new WebService();
+module.exports.WebService = WebService;

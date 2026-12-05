@@ -1,12 +1,14 @@
 const axios = require('axios');
-const { formatWhatsAppJid, normalizePhoneString } = require('./phoneUtils');
+const { formatWhatsAppJid, getCanonicalPhone, normalizePhoneString } = require('./phoneUtils');
+
+class InvalidWebhookMessageError extends Error {}
 
 class WhatsappService {
     constructor() {
         this.client = true;
         this.handler = null;
         this.sentMessageIds = new Set();
-        this.pendingOutbound = new Map(); // canonicalTarget -> expiryTimestamp[]
+        this.pendingOutbound = new Map();
     }
 
     _getConfig() {
@@ -26,31 +28,46 @@ class WhatsappService {
         }
     }
 
-    _markPendingSend(target) {
+    _markPendingSend(target, content) {
         const key = normalizePhoneString(target);
-        if (!key) return;
+        if (!key) return null;
         const now = Date.now();
-        const active = (this.pendingOutbound.get(key) || []).filter((exp) => exp > now);
-        active.push(now + 15000);
+        const active = (this.pendingOutbound.get(key) || []).filter((item) => item.expiresAt > now);
+        const pending = { key, content, expiresAt: now + 15_000 };
+        active.push(pending);
         this.pendingOutbound.set(key, active);
+        if (this.pendingOutbound.size > 500) {
+            const oldest = this.pendingOutbound.keys().next().value;
+            this.pendingOutbound.delete(oldest);
+        }
+        return pending;
     }
 
-    _consumePendingSend(jid) {
+    _hasPendingSend(jid, content) {
         const key = normalizePhoneString(jid);
-        if (!key) return false;
         const now = Date.now();
-        const active = (this.pendingOutbound.get(key) || []).filter((exp) => exp > now);
-        if (active.length === 0) {
-            this.pendingOutbound.delete(key);
-            return false;
-        }
-        active.shift();
-        if (active.length === 0) {
-            this.pendingOutbound.delete(key);
-        } else {
-            this.pendingOutbound.set(key, active);
-        }
-        return true;
+        return (this.pendingOutbound.get(key) || []).some(
+            (item) => item.expiresAt > now && (item.content === undefined || item.content === content)
+        );
+    }
+
+    _acknowledgeSend(pending, id) {
+        if (!id) return;
+        this._trackSentId(id);
+        if (!pending) return;
+        const active = (this.pendingOutbound.get(pending.key) || []).filter((item) => item !== pending);
+        if (active.length) this.pendingOutbound.set(pending.key, active);
+        else this.pendingOutbound.delete(pending.key);
+    }
+
+    _isPhoneFormatRejection(error) {
+        const { status, data } = error.response || {};
+        if (status !== 400 && status !== 422) return false;
+        const messages = [data, data?.message, data?.response?.message].flat().filter((item) => typeof item === 'string');
+        return messages.some((message) =>
+            /\b(number|jid|phone|número|telefone)\b/i.test(message)
+            && /\b(invalid|format|required|inválido|formato|obrigatório)\b/i.test(message)
+        );
     }
 
     async start(messageHandler) {
@@ -71,32 +88,31 @@ class WhatsappService {
         if (!numberToSend) return null;
         const isGroup = numberToSend.includes('@g.us');
 
-        this._markPendingSend(numberToSend);
+        const pending = this._markPendingSend(numberToSend, content);
+        const endpoint = `${apiUrl}/message/sendText/${encodeURIComponent(instanceName)}`;
+        const options = { headers: { apikey: apiKey, 'Content-Type': 'application/json' }, timeout: 10000 };
 
         try {
-            const res = await axios.post(
-                `${apiUrl}/message/sendText/${encodeURIComponent(instanceName)}`,
-                { number: numberToSend, text: content },
-                { headers: { apikey: apiKey, 'Content-Type': 'application/json' }, timeout: 10000 }
-            );
-            this._trackSentId(res.data?.key?.id);
+            const res = await axios.post(endpoint, { number: numberToSend, text: content }, options);
+            this._acknowledgeSend(pending, res.data?.key?.id);
             return res.data || { sent: true };
         } catch (error) {
-            if (!isGroup && numberToSend.includes('@s.whatsapp.net')) {
+            if (!isGroup && numberToSend.endsWith('@s.whatsapp.net') && this._isPhoneFormatRejection(error)) {
                 const digitsOnly = numberToSend.replace('@s.whatsapp.net', '');
                 try {
                     const retryRes = await axios.post(
-                        `${apiUrl}/message/sendText/${encodeURIComponent(instanceName)}`,
-                        { number: digitsOnly, text: content },
-                        { headers: { apikey: apiKey, 'Content-Type': 'application/json' }, timeout: 10000 }
+                        endpoint, { number: digitsOnly, text: content }, options
                     );
-                    this._trackSentId(retryRes.data?.key?.id);
+                    this._acknowledgeSend(pending, retryRes.data?.key?.id);
                     return retryRes.data || { sent: true };
-                } catch {
-                    // Falhou em ambos os formatos
+                } catch (retryError) {
+                    console.error('[WhatsappService] Falha ao enviar após rejeição de formato:',
+                        retryError.response?.status || retryError.code || retryError.name);
+                    return null;
                 }
             }
-            console.error('[WhatsappService] Erro ao enviar mensagem via Evolution API:', error.response ? error.response.data : error.message);
+            console.error('[WhatsappService] Erro ao enviar mensagem via Evolution API:',
+                error.response?.status || error.code || error.name);
             return null;
         }
     }
@@ -155,85 +171,96 @@ class WhatsappService {
         return { body, mediaType, mediaInfo };
     }
 
-    _dispatchItem(data) {
-        if (!data || !data.key) return;
+    _normalizeItem(data) {
+        if (!data?.key) return null;
 
         const from = this._asString(data.key.remoteJid);
-        if (!from || from === 'status@broadcast' || from.endsWith('@broadcast') || from.endsWith('@newsletter')) {
-            return;
+        if (!from || from.endsWith('@broadcast') || from.endsWith('@newsletter') || from.endsWith('@g.us')) {
+            return null;
         }
 
-        const isGroupMsg = from.includes('@g.us');
         const { body, mediaType, mediaInfo } = this._extractTextAndMedia(data);
-
-        // Ignorar eventos vazios (protocolMessage, reações, sync) ANTES de verificar fromMe
-        if (!body && !mediaType) return;
-
-        if (data.key.fromMe) {
-            if (data.key.id && this.sentMessageIds.has(data.key.id)) {
-                return;
-            }
-            if (this._consumePendingSend(from)) {
-                return; // Eco do próprio bot antes de finalizar o POST HTTP
-            }
-            if (!isGroupMsg) {
-                Promise.resolve(this.handler({
-                    from,
-                    body,
-                    mediaType,
-                    mediaInfo,
-                    isGroupMsg,
-                    isHumanAttendantReply: true,
-                    sender: { id: from },
-                    raw: data
-                })).catch((err) => {
-                    console.error('[WhatsappService] Erro no handler (fromMe):', err);
-                });
-            }
-            return;
+        if (!body && !mediaType) return null;
+        const isHumanAttendantReply = Boolean(data.key.fromMe);
+        if (isHumanAttendantReply && (this.sentMessageIds.has(data.key.id) || this._hasPendingSend(from, body))) {
+            return null;
         }
 
-        console.log(`[WhatsappService] Processando mensagem de ${from} (${mediaType || 'text'}): "${body.slice(0, 80)}"`);
-
-        Promise.resolve(this.handler({
+        return {
             from,
             body,
             mediaType,
             mediaInfo,
-            isGroupMsg,
-            isHumanAttendantReply: false,
+            isGroupMsg: false,
+            isHumanAttendantReply,
             sender: { id: from },
             raw: data
-        })).catch((err) => {
-            console.error('[WhatsappService] Erro assíncrono no handler:', err);
-        });
+        };
     }
 
-    handleEvolutionWebhook(payload) {
-        if (!this.handler || !payload || typeof payload !== 'object') return;
+    _readWebhookItems(payload) {
+        if (!payload || typeof payload !== 'object') return [];
 
         const { instanceName } = this._getConfig();
         if (instanceName && payload.instance && payload.instance !== instanceName) {
-            return;
+            return [];
         }
 
         const rawEvent = this._asString(payload.event || payload.type);
         const eventName = rawEvent.toLowerCase().replace(/[-_]/g, '.');
-        if (eventName !== 'messages.upsert') return;
+        if (eventName !== 'messages.upsert') return [];
 
-        let items = [];
-        if (Array.isArray(payload.data)) {
-            items = payload.data;
-        } else if (Array.isArray(payload.data?.messages)) {
-            items = payload.data.messages;
-        } else if (payload.data && typeof payload.data === 'object') {
-            items = [payload.data];
+        if (Array.isArray(payload.data)) return payload.data;
+        if (Array.isArray(payload.data?.messages)) return payload.data.messages;
+        if (payload.data && typeof payload.data === 'object') return [payload.data];
+        return [];
+    }
+
+    parseWebhook(payload) {
+        const instance = this._getConfig().instanceName || this._asString(payload?.instance);
+        const entries = [];
+        for (const item of this._readWebhookItems(payload)) {
+            const message = this._normalizeItem(item);
+            if (!message) continue;
+            const conversation = getCanonicalPhone(message);
+            const id = this._asString(item.key.id).trim();
+            if (!instance || !id || !conversation) {
+                throw new InvalidWebhookMessageError('A message requires instance, key.id and a valid conversation');
+            }
+
+            const base64 = item.message?.base64;
+            message.raw = {
+                key: {
+                    id,
+                    remoteJid: item.key.remoteJid,
+                    remoteJidAlt: item.key.remoteJidAlt,
+                    fromMe: message.isHumanAttendantReply
+                },
+                senderPn: item.senderPn
+            };
+            if ((message.mediaType === 'image' || message.mediaType === 'audio') && typeof base64 === 'string') {
+                message.raw.message = { base64 };
+            }
+            entries.push({ instance, id, conversation, message });
         }
+        return entries;
+    }
 
-        for (const item of items) {
-            this._dispatchItem(item);
+    async dispatchQueuedMessage(message) {
+        if (!this.handler) throw new Error('WhatsApp message handler unavailable');
+        return this.handler(message);
+    }
+
+    handleEvolutionWebhook(payload) {
+        if (!this.handler) return;
+        for (const item of this._readWebhookItems(payload)) {
+            const message = this._normalizeItem(item);
+            if (!message) continue;
+            this.dispatchQueuedMessage(message)
+                .catch((error) => console.error('[WhatsappService] Erro no handler:', error.name));
         }
     }
 }
 
 module.exports = new WhatsappService();
+module.exports.InvalidWebhookMessageError = InvalidWebhookMessageError;

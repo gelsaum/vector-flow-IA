@@ -6,6 +6,7 @@ const mediaService = require('../services/mediaService');
 const debounceService = require('../services/debounceService');
 const aiService = require('../services/aiService');
 const reminderService = require('../services/reminderService');
+const defaultTelegramAlert = require('../services/telegramAlert');
 const msgs = require('../constants/messages');
 const { getCanonicalPhone } = require('../services/phoneUtils');
 
@@ -96,12 +97,35 @@ class FlowController {
         const debounce = overrides.debounceService || debounceService;
         const ai = overrides.aiService || aiService;
         const rem = overrides.reminderService || reminderService;
+        const tg = overrides.telegramAlert || defaultTelegramAlert;
 
         if (!message || message.isGroupMsg || message.from === 'status@broadcast') return null;
 
         const from = message.from;
         const phone = getCanonicalPhone(message);
         if (!from || !phone) return null;
+
+        const reliableDelivery = message.reliableDelivery === true;
+        const operationId = reliableDelivery ? message.operationId : undefined;
+        const sessionOptions = { strict: reliableDelivery };
+        let buffered = false;
+        const awaitPreviousReplies = async () => {
+            if (await message.onBeforeImmediate?.() === false) {
+                const error = new Error('Mensagens anteriores aguardando nova tentativa');
+                error.code = 'WAIT_FOR_PREVIOUS_MESSAGES';
+                throw error;
+            }
+        };
+        const sendReply = async (text) => {
+            if (!buffered) await awaitPreviousReplies();
+            const sent = await this._safeSend(wa, from, text);
+            if (reliableDelivery && !sent) {
+                const error = new Error('Envio ao WhatsApp sem confirmação');
+                error.code = 'WHATSAPP_DELIVERY_UNCERTAIN';
+                throw error;
+            }
+        };
+        let storedLang = 'es';
 
         try {
             // Handoff humano quando atendente responde direto pelo WhatsApp da loja
@@ -116,7 +140,7 @@ class FlowController {
             }
 
             const customer = await sess.getCustomer(phone);
-            const storedLang = customer?.preferred_lang || 'es';
+            storedLang = customer?.preferred_lang || 'es';
 
             // Camada 1: Guardrail determinístico (0 tokens)
             const gate = await guard.checkIncoming(
@@ -125,14 +149,15 @@ class FlowController {
                     body: message.body,
                     mediaType: message.mediaType,
                     mediaInfo: message.mediaInfo,
-                    lang: storedLang
+                    lang: storedLang,
+                    operationId
                 },
                 sess
             );
 
             if (!gate.allowed) {
                 if (!gate.silent && gate.reply) {
-                    await this._safeSend(wa, from, gate.reply);
+                    await sendReply(gate.reply);
                 }
                 return { status: 'blocked_or_filtered', reason: gate.reason, reply: gate.reply || null };
             }
@@ -144,25 +169,34 @@ class FlowController {
             }
 
             // Atalho para resposta de lembrete (chave canônica: phone)
-            const session = await sess.getSession(phone);
+            let session = await sess.getSession(phone, sessionOptions);
             const bodyNorm = normalizeText(message.body);
+            const confirmsReminder = ['1', 'si', 's', 'sim', 'yes', 'confirmar', 'confirmo'].includes(bodyNorm);
+            const cancelsReminder = ['2', 'no', 'nao', 'n', 'cancelar'].includes(bodyNorm);
+            if (message.onBeforeImmediate && session.step === 'AWAITING_REMINDER_REPLY'
+                && !message.mediaType && (confirmsReminder || cancelsReminder)) {
+                await awaitPreviousReplies();
+                session = await sess.getSession(phone, sessionOptions);
+            }
             if (session.step === 'AWAITING_REMINDER_REPLY' && !message.mediaType) {
-                if (['1', 'si', 's', 'sim', 'yes', 'confirmar', 'confirmo'].includes(bodyNorm)) {
+                if (confirmsReminder) {
                     const reply = msgs.getLocalized(detectedLang, 'REMINDER_CONFIRMED');
-                    await this._safeSend(wa, from, reply);
                     session.step = 'START';
-                    await sess.saveSession(phone, session);
+                    await sess.saveSession(phone, session, sessionOptions);
+                    await sendReply(reply);
                     return { status: 'reminder_confirmed', reply };
                 }
-                if (['2', 'no', 'nao', 'n', 'cancelar'].includes(bodyNorm)) {
+                if (cancelsReminder) {
                     const citaId = session.data?.cancelCitaId;
                     const res = citaId
-                        ? await api.cancelarCitaPorIdForPhone(phone, citaId, 'Cancelado pelo cliente via Lembrete do Bot')
+                        ? await api.cancelarCitaPorIdForPhone(
+                            phone, citaId, 'Cancelado pelo cliente via Lembrete do Bot', { operationId }
+                        )
                         : { success: false };
-                    const reply = res.success
-                        ? msgs.getLocalized(detectedLang, 'REMINDER_CANCELLED')
-                        : msgs.getLocalized(detectedLang, 'CANCEL_ERROR');
-                    await this._safeSend(wa, from, reply);
+                    const replyKey = res.success
+                        ? 'REMINDER_CANCELLED'
+                        : (res.reason === 'needs_review' ? 'APPOINTMENT_REVIEW' : 'CANCEL_ERROR');
+                    const reply = msgs.getLocalized(detectedLang, replyKey);
                     if (res.success) {
                         rem.cancelTimer(citaId);
                         await sess.deleteReminder(citaId);
@@ -170,10 +204,19 @@ class FlowController {
                         if (freedDate) {
                             await this.notifyWaitlistForDate(freedDate, { sessionService: sess, whatsapp: wa });
                         }
+                    } else {
+                        await Promise.resolve(
+                            tg.send(
+                                'ERRO AO CANCELAR',
+                                `Cliente: ${phone}\nAção: cancelar_via_lembrete\nMotivo: ${res.reason || 'cancel_failed'}\nCita ID: ${citaId || 'N/A'}`,
+                                { cooldownKey: `ERRO AO CANCELAR:${phone}:${res.reason || 'reminder'}`, cooldownMs: 30 * 1000 }
+                            )
+                        ).catch(() => {});
                     }
                     session.step = 'START';
-                    await sess.saveSession(phone, session);
-                    return { status: 'reminder_cancelled', reply };
+                    await sess.saveSession(phone, session, sessionOptions);
+                    await sendReply(reply);
+                    return { status: res.success ? 'reminder_cancelled' : 'reminder_cancel_failed', reply };
                 }
             }
 
@@ -190,7 +233,7 @@ class FlowController {
 
                 if (!transcribed) {
                     const failMsg = msgs.getLocalized(detectedLang, 'AUDIO_TRANSCRIPTION_FAILED');
-                    await this._safeSend(wa, from, failMsg);
+                    await sendReply(failMsg);
                     return { status: 'audio_failed', reply: failMsg };
                 }
 
@@ -204,13 +247,13 @@ class FlowController {
 
                 if (!guard.isTextWithinLimit(transcribed)) {
                     const lenMsg = msgs.getLocalized(detectedLang, 'TEXT_TOO_LONG');
-                    await this._safeSend(wa, from, lenMsg);
+                    await sendReply(lenMsg);
                     return { status: 'audio_text_too_long', reply: lenMsg };
                 }
 
                 if (guard.isPromptInjectionOrAbuse(transcribed)) {
                     const strike = await guard.registerStrike(phone, 'AUDIO_INJECTION_OR_ABUSE', transcribed, detectedLang, sess);
-                    await this._safeSend(wa, from, strike.reply);
+                    await sendReply(strike.reply);
                     return { status: 'strike_audio', reply: strike.reply };
                 }
             }
@@ -219,7 +262,7 @@ class FlowController {
                 const fetched = await media.fetchMediaBase64(message.raw, message.mediaInfo?.mimetype, from);
                 if (!fetched && !textForAi) {
                     const imgFailMsg = msgs.getLocalized(detectedLang, 'IMAGE_FAILED');
-                    await this._safeSend(wa, from, imgFailMsg);
+                    await sendReply(imgFailMsg);
                     return { status: 'image_failed', reply: imgFailMsg };
                 }
 
@@ -235,7 +278,7 @@ class FlowController {
 
                     if (!imageAnalysis && !textForAi) {
                         const imgFailMsg = msgs.getLocalized(detectedLang, 'IMAGE_FAILED');
-                        await this._safeSend(wa, from, imgFailMsg);
+                        await sendReply(imgFailMsg);
                         return { status: 'image_failed', reply: imgFailMsg };
                     }
 
@@ -247,14 +290,14 @@ class FlowController {
                             detectedLang,
                             sess
                         );
-                        await this._safeSend(wa, from, strike.reply);
+                        await sendReply(strike.reply);
                         return { status: 'strike_image', reply: strike.reply };
                     }
                 }
             }
 
             // Debounce + Fila serializada por telefone + IA + Tools Urutau
-            return await debounce.enqueue(
+            const completion = debounce.enqueue(
                 phone,
                 {
                     text: message.mediaType === 'audio' ? '' : textForAi,
@@ -262,6 +305,7 @@ class FlowController {
                     image: imageAnalysis,
                     meta: {
                         from,
+                        operationId,
                         lang: detectedLang,
                         langConfident,
                         mediaType: message.mediaType || 'text'
@@ -275,12 +319,12 @@ class FlowController {
                         // Re-valida pós-debounce contra ataques divididos em múltiplas mensagens curtas
                         if (combined && !guard.isTextWithinLimit(combined)) {
                             const lenMsg = msgs.getLocalized(finalLang, 'TEXT_TOO_LONG');
-                            await this._safeSend(wa, from, lenMsg);
+                            await sendReply(lenMsg);
                             return { status: 'blocked_or_filtered', reason: 'TEXT_TOO_LONG_MERGED', reply: lenMsg };
                         }
                         if (combined && guard.isPromptInjectionOrAbuse(combined)) {
                             const strike = await guard.registerStrike(phone, 'SPLIT_INJECTION_OR_ABUSE', combined, finalLang, sess);
-                            await this._safeSend(wa, from, strike.reply);
+                            await sendReply(strike.reply);
                             return { status: 'strike_merged', reply: strike.reply };
                         }
 
@@ -302,34 +346,48 @@ class FlowController {
                             ? `${combined}\n${imageNotes}`
                             : (imageNotes || userTurnText);
 
-                        await sess.addHistory(phone, 'user', historyUserText, batch.meta.mediaType);
+                        const recordUserHistory = () => sess.addHistory(phone, 'user', historyUserText, batch.meta.mediaType);
+                        if (!reliableDelivery) await recordUserHistory();
 
-                        const currentSession = await sess.getSession(phone);
+                        const currentSession = await sess.getSession(phone, sessionOptions);
+                        const classifyConfirmation = async (action) => {
+                            if (isExplicitBookingConfirmation(combined)) return 'approve';
+                            return ai.classifyConfirmationIntent?.(combined, action, finalLang, { reportUnavailable: reliableDelivery });
+                        };
+                        const confirmationUnavailable = async () => {
+                            const error = 'Provedores de IA indisponíveis para interpretar a confirmação';
+                            if (!message.finalAttempt) return { status: 'retryable', error };
+                            const reply = msgs.getLocalized(finalLang, 'CONFIRMATION_RETRY');
+                            await sendReply(reply);
+                            return { status: 'permanent_error', error, reply };
+                        };
                         if (currentSession.step === 'AWAITING_BOOKING_CONFIRMATION' && currentSession.data?.pendingBooking) {
                             const pending = currentSession.data.pendingBooking;
-                            const isApproved = isExplicitBookingConfirmation(combined)
-                                || (typeof ai.classifyConfirmationIntent === 'function'
-                                    && (await ai.classifyConfirmationIntent(combined, 'booking', finalLang)) === 'approve');
-                            if (isApproved) {
+                            const decision = await classifyConfirmation('booking');
+                            if (decision === 'unavailable') return await confirmationUnavailable();
+                            if (decision === 'approve') {
+                                if (reliableDelivery) await recordUserHistory();
                                 const saveRes = await ai.executeTool('crear_reserva', pending, {
                                     phone,
+                                    operationId: batch.meta.operationId,
                                     lang: finalLang,
                                     apiService: api,
                                     sessionService: sess,
                                     guardrailService: guard,
                                     reminderService: rem,
+                                    telegramAlert: tg,
                                     requireBookingConfirmation: false
                                 });
-                                await sess.resetSession(phone);
+                                await sess.resetSession(phone, sessionOptions);
 
                                 const replyText = saveRes?.success
                                     ? formatBookingConfirmedReply(finalLang, pending, saveRes)
                                     : (saveRes?.reason === 'taken' || saveRes?.reason === 'validation_error'
                                         ? formatBookingUnavailableReply(finalLang, pending, saveRes)
-                                        : msgs.getLocalized(finalLang, 'API_ERROR'));
+                                        : msgs.getLocalized(finalLang, saveRes?.reason === 'needs_review' ? 'APPOINTMENT_REVIEW' : 'API_ERROR'));
 
                                 await sess.addHistory(phone, 'assistant', replyText, 'text');
-                                await this._safeSend(wa, from, replyText);
+                                await sendReply(replyText);
                                 return {
                                     status: saveRes?.success ? 'booking_confirmed' : 'booking_confirm_failed',
                                     reply: replyText
@@ -337,42 +395,44 @@ class FlowController {
                             }
 
                             // Cliente pediu alteração ou respondeu algo diferente: limpa estado pendente e deixa IA corrigir
-                            await sess.resetSession(phone);
+                            await sess.resetSession(phone, sessionOptions);
                         }
 
                         if (currentSession.step === 'AWAITING_CANCEL_CONFIRMATION' && currentSession.data?.pendingCancel) {
                             const pendingCancel = currentSession.data.pendingCancel;
-                            const isApproved = isExplicitBookingConfirmation(combined)
-                                || (typeof ai.classifyConfirmationIntent === 'function'
-                                    && (await ai.classifyConfirmationIntent(combined, 'cancel', finalLang)) === 'approve');
-                            if (isApproved) {
+                            const decision = await classifyConfirmation('cancel');
+                            if (decision === 'unavailable') return await confirmationUnavailable();
+                            if (decision === 'approve') {
+                                if (reliableDelivery) await recordUserHistory();
                                 const cancelRes = await ai.executeTool('cancelar_cita', pendingCancel, {
                                     phone,
+                                    operationId: batch.meta.operationId,
                                     lang: finalLang,
                                     apiService: api,
                                     sessionService: sess,
                                     guardrailService: guard,
                                     reminderService: rem,
+                                    telegramAlert: tg,
                                     requireCancelConfirmation: false,
                                     onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa })
                                 });
-                                await sess.resetSession(phone);
+                                await sess.resetSession(phone, sessionOptions);
 
                                 const replyText = cancelRes?.success
                                     ? (finalLang === 'pt'
                                         ? `✅ Agendamento do dia *${pendingCancel.fecha}* às *${pendingCancel.horario}* cancelado com sucesso.`
                                         : `✅ Cita del *${pendingCancel.fecha}* a las *${pendingCancel.horario}* cancelada con éxito.`)
-                                    : msgs.getLocalized(finalLang, 'CANCEL_ERROR');
+                                    : msgs.getLocalized(finalLang, cancelRes?.reason === 'needs_review' ? 'APPOINTMENT_REVIEW' : 'CANCEL_ERROR');
 
                                 await sess.addHistory(phone, 'assistant', replyText, 'text');
-                                await this._safeSend(wa, from, replyText);
+                                await sendReply(replyText);
                                 return {
                                     status: cancelRes?.success ? 'cancel_confirmed' : 'cancel_confirm_failed',
                                     reply: replyText
                                 };
                             }
 
-                            await sess.resetSession(phone);
+                            await sess.resetSession(phone, sessionOptions);
                         }
 
                         const [catalogServices, catalogProfessionals] = await Promise.all([
@@ -391,32 +451,75 @@ class FlowController {
                                 professionals: catalogProfessionals
                             },
                             context: {
+                                operationId: batch.meta.operationId,
+                                deferTransientFallback: reliableDelivery,
                                 apiService: api,
                                 sessionService: sess,
                                 guardrailService: guard,
                                 reminderService: rem,
+                                telegramAlert: tg,
                                 onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa })
                             }
                         });
 
+                        if (aiResult?.isTransientError) {
+                            if (reliableDelivery && !message.finalAttempt) {
+                                return { status: 'retryable', error: 'Provedores de IA temporariamente indisponíveis' };
+                            }
+                            await Promise.resolve(
+                                tg.send(
+                                    'ERRO PROVEDOR IA',
+                                    `Cliente: ${phone}\nAção: processTurn\nMotivo: Todos os provedores de IA falharam para a mensagem do cliente.`,
+                                    { cooldownKey: `ERRO PROVEDOR IA:${phone}`, cooldownMs: 60 * 1000 }
+                                )
+                            ).catch(() => {});
+                        }
+
                         const replyText = aiResult?.reply || msgs.getLocalized(finalLang, 'FATAL_ERROR');
+                        if (reliableDelivery) await recordUserHistory();
                         if (!aiResult?.isTransientError) {
                             await sess.addHistory(phone, 'assistant', replyText, 'text');
                         }
-                        await this._safeSend(wa, from, replyText);
+                        await sendReply(replyText);
 
+                        if (reliableDelivery && aiResult?.isTransientError) {
+                            return { status: 'permanent_error', error: 'Tentativas dos provedores de IA esgotadas', reply: replyText };
+                        }
                         return { status: 'replied', provider: aiResult?.provider, reply: replyText };
                     } catch (error) {
                         console.error('[FlowController] Erro ao processar turno IA:', error);
-                        await this._safeSend(wa, from, msgs.getLocalized(finalLang, 'FATAL_ERROR'));
-                        return { status: 'error', error: error.message };
+                        await Promise.resolve(
+                            tg.send(
+                                'ERRO NO ATENDIMENTO',
+                                `Cliente: ${phone}\nAção: handleMessage\nErro: ${error?.message || String(error)}`,
+                                { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000 }
+                            )
+                        ).catch(() => {});
+                        if (error.code !== 'WHATSAPP_DELIVERY_UNCERTAIN') {
+                            await this._safeSend(wa, from, msgs.getLocalized(finalLang, 'FATAL_ERROR'));
+                        }
+                        return { status: reliableDelivery ? 'permanent_error' : 'error', error: error.message };
                     }
-                }
+                },
+                { manualFlush: reliableDelivery && typeof message.onBuffered === 'function' }
             );
+            buffered = true;
+            message.onBuffered?.(() => debounce.flush(phone));
+            return await completion;
         } catch (outerErr) {
+            if (outerErr.code === 'WAIT_FOR_PREVIOUS_MESSAGES') return { status: 'deferred' };
             console.error('[FlowController] Erro inesperado em handleMessage:', outerErr);
-            await this._safeSend(wa, from, msgs.getLocalized(customer?.preferred_lang || 'es', 'FATAL_ERROR'));
-            return { status: 'error', error: outerErr.message };
+            await Promise.resolve(
+                tg.send(
+                    'ERRO NO ATENDIMENTO',
+                    `Cliente: ${phone}\nAção: handleMessage\nErro: ${outerErr?.message || String(outerErr)}`,
+                    { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000 }
+                )
+            ).catch(() => {});
+            if (outerErr.code !== 'WHATSAPP_DELIVERY_UNCERTAIN') {
+                await this._safeSend(wa, from, msgs.getLocalized(storedLang, 'FATAL_ERROR'));
+            }
+            return { status: reliableDelivery ? 'permanent_error' : 'error', error: outerErr.message };
         }
     }
 }
