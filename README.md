@@ -67,6 +67,18 @@ A suíte usa bancos SQLite temporários e simula as integrações externas. Para
 - Se o resultado de uma alteração no Urutau ficar incerto, confira a agenda antes de repetir a solicitação. O bot registra a operação em `ErpMutations` e exige evidência do resultado no ERP antes de confirmar uma operação que ficou pendente de revisão. Em um reagendamento parcial, a nova reserva pode estar ativa enquanto a antiga ainda aparece no ERP.
 - Uma interrupção entre o envio da resposta ao WhatsApp e o registro de conclusão da fila pode resultar em uma resposta duplicada ao retomar o evento.
 
+## Lista de espera
+
+O bot consulta o Urutau ao iniciar e a cada cinco minutos quando há inscrições pendentes. Cancelamentos e reagendamentos feitos pelo bot também disparam uma consulta. O aviso informa uma vaga compatível com a data e as preferências registradas. A reserva continua sujeita à disponibilidade e à confirmação do cliente.
+
+Cada inscrição gera um aviso. Se a Evolution não confirmar o recebimento do envio, o bot registra a falha para revisão e evita repetir uma mensagem que pode já ter chegado.
+
+## Uso da IA
+
+Pedidos simples de endereço, horário de funcionamento e lista de serviços podem ser respondidos com dados do Urutau. O mesmo vale para consultas de vagas com data, serviço e profissional identificados, como “Quais horários amanhã para corte de cabelo com Gelson?”. Pedidos ambíguos, áudios e confirmações continuam no fluxo de atendimento próprio.
+
+A rota autenticada `GET /ai/metrics` usa o mesmo header do webhook. Ela indica quantos turnos foram atendidos diretamente, quantas chamadas à LLM foram feitas, os tokens informados pelos provedores e a latência de processamento dos últimos 256 turnos. As métricas ficam em memória e reiniciam quando o processo é reiniciado. A latência começa quando o turno agrupado é processado e inclui o envio da resposta.
+
 ## Documentação complementar
 
 - [Integração com a API de agenda do Urutau](GUIA_INTEGRACION_API_AGENDA.md)

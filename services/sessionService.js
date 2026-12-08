@@ -1,6 +1,7 @@
 const sqlite3 = require('sqlite3').verbose();
 const { open } = require('sqlite');
 const path = require('path');
+const { getAsuncionDateTimeParts } = require('./phoneUtils');
 
 class SessionService {
     constructor() {
@@ -102,7 +103,7 @@ class SessionService {
                     CREATE INDEX IF NOT EXISTS idx_waitlist_date_notified
                         ON Waitlist(desired_date, notified);
                 `);
-                console.log('[SessionService] Base de dados SQLite conectada e tabelas criadas.');
+                console.info('[SessionService] Base de dados SQLite conectada e tabelas criadas.');
 
                 // Limpeza inicial + periódica a cada 6 horas
                 await this.cleanupOldSessions();
@@ -147,7 +148,7 @@ class SessionService {
             await this.db.run('DELETE FROM SecurityLogs WHERE created_at < ?', logsCutoff);
             await this.db.run('DELETE FROM Waitlist WHERE created_at < ? OR notified = 1', waitlistCutoff);
             if (result.changes > 0) {
-                console.log(`[SessionService] 🧹 Limpeza: ${result.changes} sessão(ões) antiga(s) removida(s).`);
+                console.info(`[SessionService] 🧹 Limpeza: ${result.changes} sessão(ões) antiga(s) removida(s).`);
             }
         } catch (error) {
             console.error('[SessionService] Erro na limpeza de sessões:', error.message);
@@ -175,7 +176,7 @@ class SessionService {
             } 
 
             if (now - row.lastActivity > TIMEOUT_MS) {
-                console.log(`[Session] Sessão de ${from} expirou por inatividade. Reiniciando...`);
+                console.info(`[Session] Sessão de ${from} expirou por inatividade. Reiniciando...`);
                 row = { step: 'START', data: '{}', lastActivity: now };
                 await this.db.run(
                     'UPDATE UserSessions SET step = ?, data = ?, lastActivity = ? WHERE phone = ?',
@@ -497,26 +498,27 @@ class SessionService {
         }
     }
 
-    async getWaitlistForDate(dateStr) {
-        try {
-            if (!this.db) await this.init();
-            return await this.db.all(
-                'SELECT * FROM Waitlist WHERE desired_date = ? AND notified = 0 ORDER BY created_at ASC',
-                [dateStr]
-            );
-        } catch (error) {
-            console.error('[SessionService Error] Falha ao buscar lista de espera:', error);
-            return [];
-        }
+    async getPendingWaitlist(dateStr = null) {
+        if (!this.db) await this.init();
+        const { dateStr: today } = getAsuncionDateTimeParts();
+        return this.db.all(
+            `SELECT * FROM Waitlist
+             WHERE notified = 0 AND created_at >= ? AND desired_date >= ? AND (? IS NULL OR desired_date = ?)
+             ORDER BY desired_date, created_at, id`,
+            Date.now() - 7 * 24 * 60 * 60 * 1000, today, dateStr, dateStr
+        );
+    }
+
+    async claimWaitlistNotification(id) {
+        if (!this.db) await this.init();
+        // O estado 2 evita repetir um envio cujo resultado pode ter ficado incerto.
+        const result = await this.db.run('UPDATE Waitlist SET notified = 2 WHERE id = ? AND notified = 0', id);
+        return result.changes === 1;
     }
 
     async markWaitlistNotified(id) {
-        try {
-            if (!this.db) await this.init();
-            await this.db.run('UPDATE Waitlist SET notified = 1 WHERE id = ?', [id]);
-        } catch (error) {
-            console.error('[SessionService Error] Falha ao atualizar lista de espera:', error);
-        }
+        if (!this.db) await this.init();
+        await this.db.run('UPDATE Waitlist SET notified = 1 WHERE id = ? AND notified = 2', id);
     }
 }
 

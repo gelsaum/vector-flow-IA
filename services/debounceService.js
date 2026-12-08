@@ -28,6 +28,7 @@ class DebounceService {
         if (!this.buffers.has(phone)) {
             this.buffers.set(phone, {
                 texts: [],
+                typedTexts: [],
                 images: [],
                 hasAudio: false,
                 meta: {},
@@ -38,7 +39,10 @@ class DebounceService {
         }
 
         const bucket = this.buffers.get(phone);
-        if (item.text) bucket.texts.push(item.text);
+        if (item.text) {
+            bucket.texts.push(item.text);
+            bucket.typedTexts.push(item.text);
+        }
         if (item.audioText) {
             bucket.texts.push(item.audioText);
             bucket.hasAudio = true;
@@ -71,6 +75,7 @@ class DebounceService {
         const payload = {
             phone,
             combinedText: bucket.texts.join('\n'),
+            typedText: bucket.typedTexts.join('\n'),
             images: bucket.images,
             hasAudio: bucket.hasAudio,
             meta: bucket.meta

@@ -2,6 +2,7 @@ const { format, parse, isValid } = require('date-fns');
 if (process.env.NODE_ENV !== 'test') require('dotenv').config();
 const telegramAlert = require('./telegramAlert');
 const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
+const { formatProfessionalName } = require('./professionalName');
 const mutationStore = require('./erpMutationStore');
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
@@ -11,6 +12,7 @@ class ApiService {
     constructor() {
         this.tenantId = null;
         this.branchId = null;
+        this.branchAddress = null;
         this.headers = { 'Content-Type': 'application/json' };
         this.TIMEOUT_MS = 10000;
         this._servicesCache = { data: null, expiresAt: 0 };
@@ -107,6 +109,7 @@ class ApiService {
                 if (sucursales && sucursales.length > 0) {
                     const mainBranch = sucursales.find((s) => s.is_principal) || sucursales[0];
                     this.branchId = mainBranch.id;
+                    this.branchAddress = typeof mainBranch.direccion === 'string' ? mainBranch.direccion.trim() : null;
                     this.headers['X-Branch-ID'] = String(this.branchId);
                     console.info(`[ApiService] Branch ID configurado: ${this.branchId} (${mainBranch.nombre})`);
                 } else {
@@ -119,6 +122,11 @@ class ApiService {
         } catch (error) {
             console.error('[ApiService] Erro crítico de rede ao iniciar conexão com a API:', error.message);
         }
+    }
+
+    async getBranchAddress() {
+        if (!this.branchId) await this.init();
+        return this.branchAddress;
     }
 
     async obtenerConfiguracionSucursal(forceRefresh = false) {
@@ -154,7 +162,7 @@ class ApiService {
             if (jsonData.success && jsonData.data && jsonData.data.empleados) {
                 const list = jsonData.data.empleados.map((e) => ({
                     id: e.id,
-                    name: e.nombre_completo || `${e.nombres} ${e.apellidos}`
+                    name: formatProfessionalName(e) || `Profissional #${e.id}`
                 }));
                 this._employeesCache = { data: list, expiresAt: Date.now() + CACHE_TTL_MS };
                 return list;
@@ -193,9 +201,12 @@ class ApiService {
         }
     }
 
-    async getAvailableSlots(dateStr, employeeId, servicioId = null) {
+    async getAvailableSlots(dateStr, employeeId, servicioId = null, { requireVerified = false } = {}) {
         if (!this.branchId) await this.init();
-        if (!this.branchId) return [];
+        if (!this.branchId) {
+            if (requireVerified) throw new Error('Agenda indisponível');
+            return [];
+        }
 
         const normalized = this._normalizeDateToApi(dateStr);
         const safeEmpId = this._parsePositiveInt(employeeId);
@@ -217,8 +228,14 @@ class ApiService {
                 `${this._getBaseUrl()}/agenda/disponibilidad?${params}`
             );
 
-            if (jsonData.success && jsonData.data && jsonData.data.disponibilidad && jsonData.data.disponibilidad.length > 0) {
-                const daySlots = jsonData.data.disponibilidad[0].slots || [];
+            const days = jsonData?.data?.disponibilidad;
+            const requestedDay = requireVerified && Array.isArray(days) && days.find((day) => day?.fecha === apiDate);
+            if (requireVerified && (!jsonData?.success || !Array.isArray(days)
+                || (days.length > 0 && !Array.isArray(requestedDay?.slots)))) {
+                throw new Error('Resposta de disponibilidade inconclusiva');
+            }
+            if (jsonData.success && days?.length > 0) {
+                const daySlots = (requireVerified ? requestedDay : days[0]).slots || [];
                 const isToday = apiDate === asuncionNow.dateStr;
                 const currentAsuncionMinutes = (asuncionNow.hour * 60) + asuncionNow.minute;
 
@@ -503,7 +520,7 @@ class ApiService {
                         data: cita.fecha,
                         horario: cita.hora_inicio.substring(0, 5),
                         cliente_nome: `${jsonData.data.cliente?.nombres || ''} ${jsonData.data.cliente?.apellidos || ''}`.trim(),
-                        funcionario_nome: cita.profesional?.nombre || 'N/A',
+                        funcionario_nome: formatProfessionalName(cita.profesional) || 'N/A',
                         profesional_id: cita.profesional?.id || null,
                         servicio_nome: cita.servicio?.nombre || null,
                         servicio_id: cita.servicio?.id || null,

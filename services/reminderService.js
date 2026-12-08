@@ -4,6 +4,7 @@ const whatsappService = require('./whatsappService');
 const msgs = require('../constants/messages');
 const { format, parse, isValid } = require('date-fns');
 const { getAsuncionDateTimeParts, normalizePhoneString } = require('./phoneUtils');
+const { formatProfessionalName } = require('./professionalName');
 
 class ReminderService {
     constructor() {
@@ -15,7 +16,7 @@ class ReminderService {
     }
 
     async init() {
-        console.log('[ReminderService] Inicializando...');
+        console.info('[ReminderService] Inicializando...');
 
         const reminders = await sessionService.getReminders();
         const now = Date.now();
@@ -28,7 +29,7 @@ class ReminderService {
             }
         }
 
-        console.log(`[ReminderService] Restabelecidos ${this.activeTimers.size} alarmes salvos.`);
+        console.info(`[ReminderService] Restabelecidos ${this.activeTimers.size} alarmes salvos.`);
 
         this._syncInterval = setInterval(() => this.syncAppointments(), this.SYNC_INTERVAL_MS);
         if (typeof this._syncInterval.unref === 'function') this._syncInterval.unref();
@@ -80,7 +81,7 @@ class ReminderService {
                     fechaStr
                 );
                 this.setTimer(cita_id, canonicalPhone, targetTime, horaInicioStr.substring(0, 5), profesional_nombre);
-                console.log(`[ReminderService] Lembrete agendado para cita ${cita_id} às ${format(new Date(targetTime), 'HH:mm:ss')}`);
+                console.info(`[ReminderService] Lembrete agendado para cita ${cita_id} às ${format(new Date(targetTime), 'HH:mm:ss')}`);
             }
         } catch (error) {
             console.error('[ReminderService] Erro ao agendar lembrete:', error);
@@ -101,7 +102,7 @@ class ReminderService {
     }
 
     async triggerReminder(cita_id, phone, hora_inicio, profesional_nombre) {
-        console.log(`[ReminderService] Disparando lembrete para cita ${cita_id}...`);
+        console.info(`[ReminderService] Disparando lembrete para cita ${cita_id}...`);
         const key = String(cita_id);
         this.activeTimers.delete(key);
 
@@ -126,10 +127,12 @@ class ReminderService {
 
                 await sessionService.saveSession(canonicalPhone, session);
 
-                const msg = msgs.getLocalized(lang, 'REMINDER_MSG', this.REMINDER_MINUTES, hora_inicio, profesional_nombre);
+                const professionalName = formatProfessionalName(citaAtiva.profesional)
+                    || formatProfessionalName({ name: profesional_nombre }) || 'Profissional';
+                const msg = msgs.getLocalized(lang, 'REMINDER_MSG', this.REMINDER_MINUTES, hora_inicio, professionalName);
                 await whatsappService.sendText(canonicalPhone, msg);
             } else {
-                console.log(`[ReminderService] Cita ${cita_id} não encontrada ou cancelada. Abortando lembrete.`);
+                console.info(`[ReminderService] Cita ${cita_id} não encontrada ou cancelada. Abortando lembrete.`);
             }
         } catch (error) {
             console.error('[ReminderService] Erro ao disparar lembrete:', error);
@@ -141,11 +144,11 @@ class ReminderService {
     async syncAppointments() {
         const asuncionNow = getAsuncionDateTimeParts();
         if (asuncionNow.hour < 6 || asuncionNow.hour >= 20) {
-            console.log('[ReminderService] Fora do horário comercial (America/Asuncion). Sincronização pulada.');
+            console.info('[ReminderService] Fora do horário comercial (America/Asuncion). Sincronização pulada.');
             return;
         }
 
-        console.log('[ReminderService] Iniciando sincronização de agendamentos do dia...');
+        console.info('[ReminderService] Iniciando sincronização de agendamentos do dia...');
         try {
             const todayStr = asuncionNow.dateStr;
             const citasHoje = await apiService.getReporteDiario(todayStr);
@@ -169,14 +172,14 @@ class ReminderService {
                             phone,
                             citaFecha,
                             cita.hora_inicio,
-                            cita.profesional?.nombre || 'Profissional'
+                            formatProfessionalName(cita.profesional) || 'Profissional'
                         );
                         addedCount++;
                     }
                 }
             }
             if (addedCount > 0) {
-                console.log(`[ReminderService] Sincronização concluída: ${addedCount} novos lembretes agendados.`);
+                console.info(`[ReminderService] Sincronização concluída: ${addedCount} novos lembretes agendados.`);
             }
         } catch (error) {
             console.error('[ReminderService] Erro na sincronização:', error.message);

@@ -9,6 +9,9 @@ const reminderService = require('../services/reminderService');
 const defaultTelegramAlert = require('../services/telegramAlert');
 const msgs = require('../constants/messages');
 const { getCanonicalPhone } = require('../services/phoneUtils');
+const { waitlistService } = require('../services/waitlistService');
+const directReplyService = require('../services/directReplyService');
+const { measureTurn, recordDirectReply } = require('../services/aiMetrics');
 
 function normalizeText(text) {
     if (!text) return '';
@@ -51,32 +54,13 @@ function formatBookingUnavailableReply(lang, booking, res) {
 
 class FlowController {
     async notifyWaitlistForDate(dateStr, servicesOverrides = {}) {
-        const sess = servicesOverrides.sessionService || sessionService;
-        const wa = servicesOverrides.whatsapp || whatsapp;
         if (!dateStr) return 0;
-
-        try {
-            const waiting = await sess.getWaitlistForDate(dateStr);
-            let notifiedCount = 0;
-            for (const entry of waiting) {
-                const msg = msgs.getLocalized(
-                    entry.lang || 'es',
-                    'WAITLIST_OPEN_SLOT',
-                    dateStr,
-                    entry.desired_time || '--:--',
-                    null
-                );
-                const sent = await wa.sendText(entry.phone, msg);
-                if (sent) {
-                    await sess.markWaitlistNotified(entry.id);
-                    notifiedCount++;
-                }
-            }
-            return notifiedCount;
-        } catch (err) {
-            console.error('[FlowController] Erro ao notificar lista de espera:', err.message);
-            return 0;
-        }
+        return waitlistService.check({
+            date: dateStr,
+            api: servicesOverrides.apiService,
+            sessions: servicesOverrides.sessionService,
+            whatsapp: servicesOverrides.whatsapp
+        });
     }
 
     async _safeSend(wa, to, text) {
@@ -146,7 +130,7 @@ class FlowController {
             const gate = await guard.checkIncoming(
                 phone,
                 {
-                    body: message.body,
+                    body: message.mediaType === 'audio' ? '' : message.body,
                     mediaType: message.mediaType,
                     mediaInfo: message.mediaInfo,
                     lang: storedLang,
@@ -202,7 +186,7 @@ class FlowController {
                         await sess.deleteReminder(citaId);
                         const freedDate = res.fecha || session.data?.cancelFecha;
                         if (freedDate) {
-                            await this.notifyWaitlistForDate(freedDate, { sessionService: sess, whatsapp: wa });
+                            await this.notifyWaitlistForDate(freedDate, { sessionService: sess, whatsapp: wa, apiService: api });
                         }
                     } else {
                         await Promise.resolve(
@@ -252,9 +236,9 @@ class FlowController {
                 }
 
                 if (guard.isPromptInjectionOrAbuse(transcribed)) {
-                    const strike = await guard.registerStrike(phone, 'AUDIO_INJECTION_OR_ABUSE', transcribed, detectedLang, sess);
-                    await sendReply(strike.reply);
-                    return { status: 'strike_audio', reply: strike.reply };
+                    const reply = msgs.getLocalized(detectedLang, 'AUDIO_CLARIFICATION');
+                    await sendReply(reply);
+                    return { status: 'audio_clarification', reply };
                 }
             }
 
@@ -311,7 +295,7 @@ class FlowController {
                         mediaType: message.mediaType || 'text'
                     }
                 },
-                async (batch) => {
+                (batch) => measureTurn(async () => {
                     const finalLang = batch.meta.lang || detectedLang;
                     try {
                         const combined = batch.combinedText || '';
@@ -322,10 +306,16 @@ class FlowController {
                             await sendReply(lenMsg);
                             return { status: 'blocked_or_filtered', reason: 'TEXT_TOO_LONG_MERGED', reply: lenMsg };
                         }
-                        if (combined && guard.isPromptInjectionOrAbuse(combined)) {
-                            const strike = await guard.registerStrike(phone, 'SPLIT_INJECTION_OR_ABUSE', combined, finalLang, sess);
+                        const typedText = batch.hasAudio ? batch.typedText : combined;
+                        if (typedText && guard.isPromptInjectionOrAbuse(typedText)) {
+                            const strike = await guard.registerStrike(phone, 'SPLIT_INJECTION_OR_ABUSE', typedText, finalLang, sess);
                             await sendReply(strike.reply);
                             return { status: 'strike_merged', reply: strike.reply };
+                        }
+                        if (batch.hasAudio && combined && guard.isPromptInjectionOrAbuse(combined)) {
+                            const reply = msgs.getLocalized(finalLang, 'AUDIO_CLARIFICATION');
+                            await sendReply(reply);
+                            return { status: 'audio_clarification', reply };
                         }
 
                         const imageNotes = (batch.images || [])
@@ -414,7 +404,7 @@ class FlowController {
                                     reminderService: rem,
                                     telegramAlert: tg,
                                     requireCancelConfirmation: false,
-                                    onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa })
+                                    onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa, apiService: api })
                                 });
                                 await sess.resetSession(phone, sessionOptions);
 
@@ -435,16 +425,24 @@ class FlowController {
                             await sess.resetSession(phone, sessionOptions);
                         }
 
-                        const [catalogServices, catalogProfessionals] = await Promise.all([
-                            typeof api.listarServicios === 'function' ? api.listarServicios().catch(() => []) : [],
-                            typeof api.listarProfissionaisDisponiveis === 'function' ? api.listarProfissionaisDisponiveis().catch(() => []) : []
-                        ]);
+                        let services;
+                        let professionals;
+                        const loadServices = () => services ??= api.listarServicios?.().catch(() => []) || [];
+                        const loadProfessionals = () => professionals ??= api.listarProfissionaisDisponiveis?.().catch(() => []) || [];
+                        const directRequest = currentSession.step === 'START' && !batch.hasAudio && !batch.images?.length
+                            ? directReplyService.parseRequest(userTurnText) : null;
+                        const directReply = directRequest && await directReplyService.reply(directRequest, {
+                            api, lang: finalLang, loadServices, loadProfessionals
+                        });
+                        const [catalogServices, catalogProfessionals] = directReply
+                            ? [] : await Promise.all([loadServices(), loadProfessionals()]);
 
-                        const aiResult = await ai.processTurn({
+                        const aiResult = directReply ? { reply: directReply, provider: 'direct' } : await ai.processTurn({
                             phone,
                             text: userTurnText,
                             storedHistoryText: historyUserText,
                             lang: finalLang,
+                            hasAudio: batch.hasAudio,
                             imageContext: batch.images,
                             catalog: {
                                 services: catalogServices,
@@ -458,7 +456,7 @@ class FlowController {
                                 guardrailService: guard,
                                 reminderService: rem,
                                 telegramAlert: tg,
-                                onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa })
+                                onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa, apiService: api })
                             }
                         });
 
@@ -481,6 +479,7 @@ class FlowController {
                             await sess.addHistory(phone, 'assistant', replyText, 'text');
                         }
                         await sendReply(replyText);
+                        if (directReply) recordDirectReply();
 
                         if (reliableDelivery && aiResult?.isTransientError) {
                             return { status: 'permanent_error', error: 'Tentativas dos provedores de IA esgotadas', reply: replyText };
@@ -500,7 +499,7 @@ class FlowController {
                         }
                         return { status: reliableDelivery ? 'permanent_error' : 'error', error: error.message };
                     }
-                },
+                }),
                 { manualFlush: reliableDelivery && typeof message.onBuffered === 'function' }
             );
             buffered = true;

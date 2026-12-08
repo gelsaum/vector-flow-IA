@@ -7,6 +7,7 @@ const { WebhookInbox } = require('./services/webhookInbox');
 const sessionService = require('./services/sessionService');
 const flowController = require('./controllers/flowController');
 const reminderService = require('./services/reminderService');
+const { waitlistService } = require('./services/waitlistService');
 
 const inbox = new WebhookInbox();
 const webService = new WebService({ whatsapp, inbox });
@@ -26,7 +27,7 @@ process.on('uncaughtException', async (err) => {
 });
 
 const startup = (async () => {
-    console.log('Iniciando sistema VectorFlow (Multimodal AI Architecture)...');
+    console.info('Iniciando sistema VectorFlow (Multimodal AI Architecture)...');
 
     try {
         await sessionService.init();
@@ -36,7 +37,8 @@ const startup = (async () => {
         await whatsapp.start(flowController.handleMessage.bind(flowController));
         inbox.start(whatsapp.dispatchQueuedMessage.bind(whatsapp));
         await webService.init();
-        console.log('✅ Webhook, fila SQLite e lembretes iniciados.');
+        waitlistService.start();
+        console.info('✅ Webhook, fila SQLite e lembretes iniciados.');
     } catch (e) {
         console.error('Fallo crítico al inicializar módulos:', e);
         process.exit(1);
@@ -49,9 +51,10 @@ async function shutdown(signal) {
     shuttingDown = true;
     const deadline = setTimeout(() => process.exit(1), 30_000);
     try {
-        console.log(`[VectorFlow] Encerrando após ${signal}.`);
+        console.info(`[VectorFlow] Encerrando após ${signal}.`);
         await startup;
         await webService.close();
+        await waitlistService.stop();
         await inbox.close();
         await sessionService.close();
     } catch (error) {

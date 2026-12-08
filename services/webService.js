@@ -3,6 +3,7 @@ const http = require('http');
 const crypto = require('crypto');
 const defaultWhatsapp = require('./whatsappService');
 const { InvalidWebhookMessageError } = defaultWhatsapp;
+const aiMetrics = require('./aiMetrics');
 
 class WebService {
     constructor({ whatsapp = defaultWhatsapp, inbox = null } = {}) {
@@ -63,6 +64,8 @@ class WebService {
             }
         });
 
+        this.app.get('/ai/metrics', requireAuth, (req, res) => res.json(aiMetrics.snapshot()));
+
         this.app.post('/webhook', requireAuth, express.json({ limit }), express.urlencoded({
             limit, extended: true
         }), async (req, res) => {
@@ -88,7 +91,7 @@ class WebService {
             const listen = () => this.server.listen(this.port, this.host);
             const onError = (error) => {
                 if (error.code === 'EADDRINUSE' && process.env.NODE_ENV !== 'production') {
-                    console.log(`Porta ${this.port} em uso, tentando próxima...`);
+                    console.info(`Porta ${this.port} em uso, tentando próxima...`);
                     this.port++;
                     listen();
                     return;
@@ -107,9 +110,9 @@ class WebService {
             this.server.on('error', onError);
             listen();
         }).then(() => {
-            console.log(`🚀 Servidor Web iniciado em http://${this.host}:${this.port}`);
+            console.info(`🚀 Servidor Web iniciado em http://${this.host}:${this.port}`);
             this.getNgrokUrl().then((ngrokUrl) => {
-                if (ngrokUrl) console.log(`Webhook público: ${ngrokUrl}/webhook`);
+                if (ngrokUrl) console.info(`Webhook público: ${ngrokUrl}/webhook`);
             }).catch((error) => console.error('[WebService] Falha ao consultar túnel:', error.code || error.name));
         });
     }

@@ -16,6 +16,7 @@ const MESSAGES_I18N = {
         },
         STRIKE_3_BLOCKED: '🚫 Atención automática suspendida temporalmente por uso indebido de este canal.',
         AUDIO_TRANSCRIPTION_FAILED: '🎤 No pude entender bien el audio. ¿Podrías enviarlo de nuevo más claro o escribir tu mensaje?',
+        AUDIO_CLARIFICATION: '🎤 No entendí bien una parte del audio. ¿Quieres reservar un horario o consultar por algún servicio? Puedes escribirlo o enviarme otro audio.',
         IMAGE_FAILED: '📷 No pude descargar la imagen. ¿Podrías enviarla de nuevo o describirnos lo que buscas?',
         API_ERROR: '⚠️ Tuvimos un inconveniente momentáneo con el sistema de agenda. Por favor, inténtalo de nuevo en unos minutos.',
         CANCEL_ERROR: '❌ Hubo un error al cancelar la cita. Inténtalo de nuevo.',
@@ -31,9 +32,9 @@ const MESSAGES_I18N = {
             return `✅ ¡Excelente! Te esperamos en ${name}.`;
         },
         REMINDER_CANCELLED: '✅ Entendido. Tu cita ha sido cancelada con éxito para liberar el espacio. ¡Esperamos verte pronto!',
-        WAITLIST_OPEN_SLOT: (fecha, hora, pro) => {
+        WAITLIST_OPEN_SLOT: (fecha, hora, pro, servicio) => {
             const { name } = getBusinessConfig();
-            return `🎉 *¡Buenas noticias de ${name}!*\nSe acaba de liberar un espacio el *${fecha}* a las *${hora}*${pro ? ` con *${pro}*` : ''}. ¿Te gustaría reservarlo?`;
+            return `🎉 *¡Buenas noticias de ${name}!*\nHay disponibilidad para *${servicio}* el *${fecha}* a las *${hora}* con *${pro}*. ¿Te gustaría reservar ese horario?`;
         }
     },
     pt: {
@@ -51,6 +52,7 @@ const MESSAGES_I18N = {
         },
         STRIKE_3_BLOCKED: '🚫 Atendimento automático suspenso temporariamente por uso indevido deste canal.',
         AUDIO_TRANSCRIPTION_FAILED: '🎤 Não consegui entender bem o áudio. Você pode enviar novamente ou digitar sua mensagem?',
+        AUDIO_CLARIFICATION: '🎤 Não entendi bem uma parte do áudio. Você quer marcar um horário ou perguntar sobre algum serviço? Pode escrever ou mandar outro áudio.',
         IMAGE_FAILED: '📷 Não consegui abrir a imagem. Pode enviar novamente ou descrever o serviço que procura?',
         API_ERROR: '⚠️ Tivemos uma instabilidade momentânea no sistema de agenda. Por favor, tente novamente em alguns instantes.',
         CANCEL_ERROR: '❌ Não foi possível cancelar este agendamento. Tente novamente.',
@@ -66,9 +68,9 @@ const MESSAGES_I18N = {
             return `✅ Perfeito! Te esperamos em ${name}.`;
         },
         REMINDER_CANCELLED: '✅ Tudo certo! Seu horário foi cancelado para liberar a vaga. Esperamos te ver em breve!',
-        WAITLIST_OPEN_SLOT: (fecha, hora, pro) => {
+        WAITLIST_OPEN_SLOT: (fecha, hora, pro, servico) => {
             const { name } = getBusinessConfig();
-            return `🎉 *Boa notícia de ${name}!*\nAcabou de liberar um horário em *${fecha}* às *${hora}*${pro ? ` com *${pro}*` : ''}. Quer reservar essa vaga?`;
+            return `🎉 *Boa notícia de ${name}!*\nHá uma vaga para *${servico}* em *${fecha}* às *${hora}* com *${pro}*. Quer reservar esse horário?`;
         }
     }
 };
