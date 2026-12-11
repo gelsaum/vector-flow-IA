@@ -1,5 +1,6 @@
 const msgs = require('../constants/messages');
 const { getAsuncionDateTimeParts } = require('./phoneUtils');
+const { localizeServiceName, canonicalServiceKey } = require('./serviceLocalization');
 
 const FAQS = {
     address: /^(?:endereco|qual (?:e )?o endereco(?: de voces)?|onde (?:fica|voces ficam)|direccion|cual es la direccion|donde (?:estan|queda))$/,
@@ -24,8 +25,22 @@ function parseRequest(text) {
     return { kind: 'availability', day, service, professional };
 }
 
-function serviceName(value) {
-    return normalize(value).replace(/\bcorte de cabelo\b/g, 'corte de pelo');
+function formatPeriodSummary(slots, lang) {
+    const morning = slots.filter((s) => s < '12:00');
+    const afternoon = slots.filter((s) => s >= '12:00');
+    const isPt = lang === 'pt';
+    const lines = [];
+    if (morning.length > 0) {
+        lines.push(isPt
+            ? `• *Manhã:* ${morning[0]} às ${morning[morning.length - 1]} (${morning.length} opções)`
+            : `• *Mañana:* ${morning[0]} a ${morning[morning.length - 1]} (${morning.length} opciones)`);
+    }
+    if (afternoon.length > 0) {
+        lines.push(isPt
+            ? `• *Tarde:* ${afternoon[0]} às ${afternoon[afternoon.length - 1]} (${afternoon.length} opções)`
+            : `• *Tarde:* ${afternoon[0]} a ${afternoon[afternoon.length - 1]} (${afternoon.length} opciones)`);
+    }
+    return lines.join('\n');
 }
 
 function matchingDate(day) {
@@ -58,7 +73,7 @@ async function reply(request, { api, lang, loadServices, loadProfessionals }) {
     }
     if (request.kind === 'services') {
         const services = await loadServices();
-        const lines = services.filter((service) => service.nombre).map((service) => `• ${service.nombre}`);
+        const lines = services.filter((service) => service.nombre).map((service) => `• ${localizeServiceName(service.nombre, lang)}`);
         if (!lines.length) return null;
         return `${isPt ? '*Serviços disponíveis*' : '*Servicios disponibles*'}\n${lines.join('\n')}`;
     }
@@ -66,7 +81,7 @@ async function reply(request, { api, lang, loadServices, loadProfessionals }) {
     const date = matchingDate(request.day);
     if (!date) return null;
     const [services, professionals] = await Promise.all([loadServices(), loadProfessionals()]);
-    const matchingServices = services.filter((service) => serviceName(service.nombre) === serviceName(request.service));
+    const matchingServices = services.filter((service) => canonicalServiceKey(service.nombre) === canonicalServiceKey(request.service));
     const matchingProfessionals = professionals.filter((professional) => {
         const name = normalize(professional.name);
         return name === request.professional || name.split(' ')[0] === request.professional;
@@ -77,10 +92,17 @@ async function reply(request, { api, lang, loadServices, loadProfessionals }) {
     const [professional] = matchingProfessionals;
     try {
         const slots = await api.getAvailableSlots(date, professional.id, service.id, { requireVerified: true });
-        const label = `*${service.nombre}* ${isPt ? 'com' : 'con'} *${professional.name}* ${isPt ? 'em' : 'el'} *${date}*`;
+        const displayService = localizeServiceName(service.nombre, lang);
+        const label = `*${displayService}* ${isPt ? 'com' : 'con'} *${professional.name}* ${isPt ? 'em' : 'el'} *${date}*`;
         if (!slots.length) {
             return isPt ? `Não há horários disponíveis para ${label}. Quer consultar outro dia?`
                 : `No hay horarios disponibles para ${label}. ¿Quieres consultar otro día?`;
+        }
+        if (slots.length > 12) {
+            const summary = formatPeriodSummary(slots, lang);
+            return isPt
+                ? `📅 Temos horários disponíveis para ${label}:\n${summary}\n\nVocê prefere de *manhã*, à *tarde* ou algum horário específico?`
+                : `📅 Tenemos horarios disponibles para ${label}:\n${summary}\n\n¿Prefieres por la *mañana*, por la *tarde* o algún horario específico?`;
         }
         const lines = slots.map((slot) => `• ${slot}`).join('\n');
         return isPt ? `📅 Horários disponíveis para ${label}:\n${lines}\n\nQual horário você prefere?`

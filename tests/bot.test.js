@@ -629,7 +629,7 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
 
         const before = aiMetrics.snapshot();
         assert.match((await deliverText('E qual e o endereço?')).reply, /Rua Central, 10/);
-        assert.match((await deliverText('Qual servicios vocês oferecem?')).reply, /Corte de Pelo/);
+        assert.match((await deliverText('Qual servicios vocês oferecem?')).reply, /Corte de Cabelo/);
         assert.deepEqual(directReplyService.parseRequest('quais serivcos vcs oferecem'), { kind: 'services' });
         assert.match((await deliverText('Qual é o horário de funcionamento?')).reply, /07:00.*19:30/);
         guardrailService.resetRateLimits();
@@ -1476,7 +1476,7 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
             professionals: [{ id: 1, name: 'Dapper Bloemer, Fernanda' }]
         };
         const promptWithCatalog = aiService._buildSystemPrompt({ lang: 'pt', catalog });
-        assert.equal(promptWithCatalog.includes('[id=2] Corte de Pelo'), true);
+        assert.equal(promptWithCatalog.includes('[id=2] Corte de Cabelo'), true);
         assert.match(promptWithCatalog, /Profissionais do catálogo: 1\s+- \[id=1\] Fernanda Dapper Bloemer/);
         assert.match(promptWithCatalog, /Se houver só um profissional/);
 
@@ -2334,5 +2334,165 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.match(alerts[0].msg, /cancelar_via_lembrete/);
         assert.equal(alerts[1].tipo, 'ERRO NO ATENDIMENTO');
         assert.match(alerts[1].msg, /Crash simulado no turno/);
+    });
+
+    it('calculates available slots dynamically from single and combined service durations and deduplicates API slots', async () => {
+        const originalFetch = global.fetch;
+        const origBranchId = apiService.branchId;
+        const origTenantId = apiService.tenantId;
+        const origServicesCache = apiService._servicesCache;
+
+        apiService.branchId = 1;
+        apiService.tenantId = 'studioferreira';
+        apiService._servicesCache = {
+            data: [
+                { id: 1, nombre: 'Corte de Pelo', duracion: 25, precio: 0 },
+                { id: 2, nombre: 'Barba', duracion: 12, precio: 0 },
+                { id: 3, nombre: 'Cejas', duracion: 5, precio: 0 }
+            ],
+            expiresAt: Date.now() + 60000
+        };
+
+        // 07:00..11:30 free (with 07:00/07:15 duplicated), 11:00 unavailable to test contiguous multi-service block check
+        const buildSlots = (bookedAt = new Set()) => {
+            const times = ['07:00', '07:15', '07:30', '07:45', '08:00', '08:15', '08:30', '08:45', '10:30', '10:45', '11:00', '11:15', '11:30'];
+            const list = times.map((t) => {
+                const [h, m] = t.split(':').map(Number);
+                const endMin = h * 60 + m + 15;
+                const endStr = `${String(Math.floor(endMin / 60)).padStart(2, '0')}:${String(endMin % 60).padStart(2, '0')}:00`;
+                return { hora_inicio: `${t}:00`, hora_fin: endStr, disponible: !bookedAt.has(t) };
+            });
+            // Duplicate 07:00 and 07:15 to mirror Urutau API quirk
+            list.unshift({ hora_inicio: '07:15:00', hora_fin: '07:30:00', disponible: true });
+            list.unshift({ hora_inicio: '07:00:00', hora_fin: '07:15:00', disponible: true });
+            return list;
+        };
+
+        let lastQueriedServiceId = null;
+        global.fetch = async (url) => {
+            const parsed = new URL(url);
+            lastQueriedServiceId = Number(parsed.searchParams.get('servicio_id'));
+            const booked = lastQueriedServiceId === 1 ? new Set(['11:00']) : new Set();
+            return new Response(JSON.stringify({
+                success: true,
+                data: {
+                    disponibilidad: [{ fecha: '2099-12-11', slots: buildSlots(booked) }]
+                }
+            }), { status: 200 });
+        };
+
+        try {
+            // 1. Corte de Pelo (25 min) -> spacing 25 min on 15-min grid: 07:00, 07:30, 08:00, 08:30, 10:30, 11:15 (11:00 booked)
+            const corteSlots = await apiService.getAvailableSlots('2099-12-11', 1, 1);
+            assert.deepEqual(corteSlots, ['07:00', '07:30', '08:00', '08:30', '10:30', '11:15']);
+
+            // 2. Barba (12 min) -> spacing 15 min (deduplicated 07:00, 07:15...)
+            const barbaSlots = await apiService.getAvailableSlots('2099-12-11', 1, 2);
+            assert.deepEqual(barbaSlots.slice(0, 6), ['07:00', '07:15', '07:30', '07:45', '08:00', '08:15']);
+
+            // 3. Cejas (5 min) -> spacing 15 min
+            const cejasSlots = await apiService.getAvailableSlots('2099-12-11', 1, 3);
+            assert.equal(cejasSlots.length, 13);
+
+            // 4. Multi-service Corte + Barba (25 + 12 = 37 min -> needs 3 contiguous 15-min blocks, 45-min spacing)
+            // 08:30 only has 08:30,08:45 (missing 09:00 -> rejected); 10:30 needs 10:30,10:45,11:00 (11:00 booked -> rejected); 11:15 needs 11:15,11:30,11:45 (11:45 lunch -> rejected)
+            const comboSlots = await apiService.getAvailableSlots('2099-12-11', 1, 2, { servicioIds: [2, 1] });
+            assert.equal(lastQueriedServiceId, 1); // longest duration service (25 min) queried first
+            assert.deepEqual(comboSlots, ['07:00', '07:45']);
+        } finally {
+            global.fetch = originalFetch;
+            apiService.branchId = origBranchId;
+            apiService.tenantId = origTenantId;
+            apiService._servicesCache = origServicesCache;
+        }
+    });
+
+    it('aiService forwards servicios_ids to consultar_disponibilidad and combines names in crear_reserva', async () => {
+        const phone = '595981000095';
+        let capturedArgs = null;
+        const mockApi = {
+            listarServicios: async () => [
+                { id: 1, nombre: 'Corte de Pelo', duracion: 25, precio: 0 },
+                { id: 2, nombre: 'Barba', duracion: 12, precio: 0 }
+            ],
+            listarProfissionaisDisponiveis: async () => [{ id: 5, name: 'Cassiano, Yuri' }],
+            getAvailableSlots: async (fecha, proId, svcId, opts) => {
+                capturedArgs = { fecha, proId, svcId, opts };
+                return ['07:00', '07:45', '08:30'];
+            }
+        };
+
+        const avail = await aiService.executeTool('consultar_disponibilidad', {
+            profesional_id: 5,
+            servicio_id: 1,
+            servicios_ids: [1, 2],
+            fecha: '2099-12-11'
+        }, { phone, lang: 'pt', apiService: mockApi, sessionService, guardrailService, reminderService });
+
+        assert.deepEqual(avail.servicios_ids, [1, 2]);
+        assert.equal(avail.duracion_total_minutos, 37);
+        assert.deepEqual(capturedArgs.opts, { servicioIds: [1, 2] });
+
+        const booking = await aiService.executeTool('crear_reserva', {
+            cliente_nome: 'Gelson',
+            profesional_id: 5,
+            servicio_id: 1,
+            servicios_ids: [1, 2],
+            fecha: '2099-12-11',
+            hora_inicio: '07:45'
+        }, {
+            phone,
+            lang: 'pt',
+            apiService: mockApi,
+            sessionService,
+            guardrailService,
+            reminderService,
+            requireBookingConfirmation: true
+        });
+        assert.equal(booking.pending_confirmation, true);
+        assert.equal(booking.summary.servicio_nome, 'Corte de Cabelo + Barba');
+        assert.deepEqual(booking.summary.servicios_ids, [1, 2]);
+        assert.match(booking.summary.observaciones, /Corte de Cabelo \+ Barba/);
+    });
+
+    it('localizes service names PT/ES, summarizes >12 slots by period, and enforces service-first prompt order', async () => {
+        const { localizeServiceName } = require('../services/serviceLocalization');
+        assert.equal(localizeServiceName('Corte de Pelo', 'pt'), 'Corte de Cabelo');
+        assert.equal(localizeServiceName('Cejas', 'pt'), 'Sobrancelhas');
+        assert.equal(localizeServiceName('Depilacion', 'pt'), 'Depilação');
+        assert.equal(localizeServiceName('Sobrancelhas', 'es'), 'Cejas');
+
+        const manySlots = [
+            '07:00', '07:30', '08:00', '08:30', '09:00', '09:30', '10:00',
+            '13:15', '13:45', '14:15', '14:45', '15:15', '15:45', '16:15'
+        ];
+        const req = directReplyService.parseRequest('Quais horários 2099-12-28 para sobrancelhas com Vitor?');
+        assert.equal(req?.kind, 'availability');
+
+        const reply = await directReplyService.reply(req, {
+            lang: 'pt',
+            loadServices: async () => [{ id: 3, nombre: 'Cejas' }],
+            loadProfessionals: async () => [{ id: 1, name: 'Vitor Gonzalves' }],
+            api: { getAvailableSlots: async () => manySlots }
+        });
+        assert.match(reply, /\*Sobrancelhas\*/);
+        assert.match(reply, /\*Manhã:\* 07:00 às 10:00/);
+        assert.match(reply, /\*Tarde:\* 13:15 às 16:15/);
+        assert.doesNotMatch(reply, /• 08:30/);
+
+        const promptPt = aiService._buildSystemPrompt({
+            lang: 'pt',
+            catalog: {
+                services: [
+                    { id: 1, nombre: 'Corte de Pelo', duracion: 25, precio: 0 },
+                    { id: 3, nombre: 'Cejas', duracion: 5, precio: 0 }
+                ],
+                professionals: [{ id: 1, name: 'Gonzalves, Vitor' }]
+            }
+        });
+        assert.match(promptPt, /\[id=1\] Corte de Cabelo/);
+        assert.match(promptPt, /\[id=3\] Sobrancelhas/);
+        assert.match(promptPt, /ORDEM OBRIGATÓRIA ANTES DE PASSAR HORÁRIOS/);
+        assert.match(promptPt, /LISTA ENXUTA DE HORÁRIOS/);
     });
 });

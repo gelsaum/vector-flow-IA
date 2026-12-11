@@ -12,6 +12,7 @@ const { getCanonicalPhone } = require('../services/phoneUtils');
 const { waitlistService } = require('../services/waitlistService');
 const directReplyService = require('../services/directReplyService');
 const { measureTurn, recordDirectReply } = require('../services/aiMetrics');
+const { localizeServiceName } = require('../services/serviceLocalization');
 
 function normalizeText(text) {
     if (!text) return '';
@@ -32,13 +33,14 @@ function isExplicitBookingConfirmation(text) {
 }
 
 function formatBookingConfirmedReply(lang, booking, res) {
+    const svcDisplay = localizeServiceName(booking.servicio_nome, lang);
     const codeLine = res?.numero_cita
         ? (lang === 'pt' ? `\n• *Código:* ${res.numero_cita}` : `\n• *Código:* ${res.numero_cita}`)
         : '';
     if (lang === 'pt') {
-        return `✅ *Agendamento confirmado!*\n\n• *Nome:* ${booking.cliente_nome}\n• *Serviço:* ${booking.servicio_nome}\n• *Profissional:* ${booking.profesional_nome}\n• *Data:* ${booking.fecha}\n• *Horário:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos um lembrete 20 minutos antes. Até lá!`;
+        return `✅ *Agendamento confirmado!*\n\n• *Nome:* ${booking.cliente_nome}\n• *Serviço:* ${svcDisplay}\n• *Profissional:* ${booking.profesional_nome}\n• *Data:* ${booking.fecha}\n• *Horário:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos um lembrete 20 minutos antes. Até lá!`;
     }
-    return `✅ *¡Cita confirmada!*\n\n• *Nombre:* ${booking.cliente_nome}\n• *Servicio:* ${booking.servicio_nome}\n• *Profesional:* ${booking.profesional_nome}\n• *Fecha:* ${booking.fecha}\n• *Horario:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos un recordatorio 20 minutos antes. ¡Te esperamos!`;
+    return `✅ *¡Cita confirmada!*\n\n• *Nombre:* ${booking.cliente_nome}\n• *Servicio:* ${svcDisplay}\n• *Profesional:* ${booking.profesional_nome}\n• *Fecha:* ${booking.fecha}\n• *Horario:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos un recordatorio 20 minutos antes. ¡Te esperamos!`;
 }
 
 function formatBookingUnavailableReply(lang, booking, res) {

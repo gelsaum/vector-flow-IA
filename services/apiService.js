@@ -201,7 +201,110 @@ class ApiService {
         }
     }
 
-    async getAvailableSlots(dateStr, employeeId, servicioId = null, { requireVerified = false } = {}) {
+    _parseTimeToMinutes(timeStr) {
+        const match = String(timeStr || '').trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+        if (!match) return null;
+        const h = Number(match[1]);
+        const m = Number(match[2]);
+        if (h > 23 || m > 59) return null;
+        return (h * 60) + m;
+    }
+
+    _formatMinutesToHHMM(totalMinutes) {
+        const h = Math.floor(totalMinutes / 60);
+        const m = totalMinutes % 60;
+        return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    }
+
+    async _resolveRequestedServicesDuration(primaryServiceId, servicioIds = null) {
+        const rawList = Array.isArray(servicioIds) ? servicioIds : [];
+        const uniqueIds = [];
+        for (const id of [...rawList, primaryServiceId]) {
+            const parsed = this._parsePositiveInt(id);
+            if (parsed && !uniqueIds.includes(parsed)) uniqueIds.push(parsed);
+        }
+
+        const fallbackPrimary = this._parsePositiveInt(primaryServiceId) || uniqueIds[0] || null;
+        const services = await this.listarServicios().catch(() => []);
+        let totalDuration = 0;
+        let longestServiceId = fallbackPrimary;
+        let longestDuration = -1;
+
+        for (const id of uniqueIds) {
+            const svc = Array.isArray(services) ? services.find((s) => Number(s.id) === id) : null;
+            const dur = Number(svc?.duracion);
+            if (Number.isFinite(dur) && dur > 0) {
+                totalDuration += dur;
+                if (dur > longestDuration) {
+                    longestDuration = dur;
+                    longestServiceId = id;
+                }
+            }
+        }
+
+        return {
+            ids: uniqueIds,
+            primaryServiceId: longestServiceId || fallbackPrimary,
+            totalDurationMinutes: totalDuration > 0 ? totalDuration : 40,
+            isMultiService: uniqueIds.length > 1
+        };
+    }
+
+    _filterDaySlotsByDuration(daySlots, { isToday, currentAsuncionMinutes, totalDurationMinutes, isMultiService }) {
+        const slotStatusByMinute = new Map();
+        let slotStepMinutes = 15;
+        let stepResolved = false;
+
+        for (const slot of daySlots || []) {
+            const startMin = this._parseTimeToMinutes(slot?.hora_inicio);
+            if (startMin === null) continue;
+            if (!stepResolved && slot?.hora_fin) {
+                const endMin = this._parseTimeToMinutes(slot.hora_fin);
+                if (endMin !== null && endMin > startMin && (endMin - startMin) <= 120) {
+                    slotStepMinutes = endMin - startMin;
+                    stepResolved = true;
+                }
+            }
+            const prev = slotStatusByMinute.get(startMin);
+            slotStatusByMinute.set(startMin, prev === false ? false : Boolean(slot.disponible));
+        }
+
+        const availableMinutes = [...slotStatusByMinute.entries()]
+            .filter(([mins, available]) => {
+                if (!available) return false;
+                if (isToday && mins <= currentAsuncionMinutes) return false;
+                // Filtro de Horário de Almoço: Bloquear entre 11:31 e 13:14
+                if (mins > 690 && mins < 795) return false;
+                return true;
+            })
+            .map(([mins]) => mins)
+            .sort((a, b) => a - b);
+
+        const availableSet = new Set(availableMinutes);
+        const blocksNeeded = isMultiService ? Math.max(1, Math.ceil(totalDurationMinutes / slotStepMinutes)) : 1;
+        const candidates = blocksNeeded > 1
+            ? availableMinutes.filter((start) => {
+                for (let k = 0; k < blocksNeeded; k++) {
+                    if (!availableSet.has(start + (k * slotStepMinutes))) return false;
+                }
+                return true;
+            })
+            : availableMinutes;
+
+        const spacingMinutes = Math.max(slotStepMinutes, totalDurationMinutes);
+        const availableTimes = [];
+        let lastAddedMinutes = -1000;
+        for (const mins of candidates) {
+            if (mins >= lastAddedMinutes + spacingMinutes) {
+                availableTimes.push(this._formatMinutesToHHMM(mins));
+                lastAddedMinutes = mins;
+            }
+        }
+        return availableTimes;
+    }
+
+    async getAvailableSlots(dateStr, employeeId, servicioId = null, options = {}) {
+        const { requireVerified = false, servicioIds = null } = options || {};
         if (!this.branchId) await this.init();
         if (!this.branchId) {
             if (requireVerified) throw new Error('Agenda indisponível');
@@ -215,11 +318,13 @@ class ApiService {
 
         const { apiDate } = normalized;
         const asuncionNow = getAsuncionDateTimeParts();
+        const { primaryServiceId, totalDurationMinutes, isMultiService } =
+            await this._resolveRequestedServicesDuration(resolvedServiceId, servicioIds);
 
         try {
             const params = new URLSearchParams({
                 profesional_id: String(safeEmpId),
-                servicio_id: String(resolvedServiceId),
+                servicio_id: String(primaryServiceId),
                 fecha_desde: apiDate,
                 fecha_hasta: apiDate
             });
@@ -239,30 +344,12 @@ class ApiService {
                 const isToday = apiDate === asuncionNow.dateStr;
                 const currentAsuncionMinutes = (asuncionNow.hour * 60) + asuncionNow.minute;
 
-                const availableTimes = [];
-                let lastAddedMinutes = -100;
-
-                for (const slot of daySlots) {
-                    if (!slot.disponible) continue;
-
-                    const timeStr = slot.hora_inicio.substring(0, 5);
-                    const [h, m] = timeStr.split(':').map(Number);
-                    const currentSlotMinutes = (h * 60) + m;
-
-                    if (isToday && currentSlotMinutes <= currentAsuncionMinutes) {
-                        continue;
-                    }
-
-                    // Filtro de Horário de Almoço: Bloquear entre 11:31 e 13:14
-                    if (currentSlotMinutes > 690 && currentSlotMinutes < 795) continue;
-
-                    // Filtro de 40 minutos
-                    if (currentSlotMinutes >= lastAddedMinutes + 40) {
-                        availableTimes.push(timeStr);
-                        lastAddedMinutes = currentSlotMinutes;
-                    }
-                }
-                return availableTimes;
+                return this._filterDaySlotsByDuration(daySlots, {
+                    isToday,
+                    currentAsuncionMinutes,
+                    totalDurationMinutes,
+                    isMultiService
+                });
             }
             return [];
         } catch (error) {
