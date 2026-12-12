@@ -805,7 +805,9 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
                             fecha: futureDate,
                             slots: [
                                 { hora_inicio: '10:00:00', disponible: true },
-                                { hora_inicio: '15:00:00', disponible: true }
+                                { hora_inicio: '10:15:00', disponible: true },
+                                { hora_inicio: '15:00:00', disponible: true },
+                                { hora_inicio: '15:15:00', disponible: true }
                             ]
                         }]
                     }
@@ -839,6 +841,9 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
                 return new Response(JSON.stringify({ success: true }), { status: 200 });
             }
             if (url.includes('/agenda/reporte-diario')) {
+                if (new URL(url).searchParams.has('profesional_id')) {
+                    return Response.json({ success: true, data: { fecha: futureDate, citas: [] } });
+                }
                 return new Response(JSON.stringify({
                     success: true,
                     data: {
@@ -2371,6 +2376,9 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         let lastQueriedServiceId = null;
         global.fetch = async (url) => {
             const parsed = new URL(url);
+            if (parsed.pathname.endsWith('/agenda/reporte-diario')) {
+                return Response.json({ success: true, data: { fecha: '2099-12-11', citas: [] } });
+            }
             lastQueriedServiceId = Number(parsed.searchParams.get('servicio_id'));
             const booked = lastQueriedServiceId === 1 ? new Set(['11:00']) : new Set();
             return new Response(JSON.stringify({
@@ -2382,29 +2390,201 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         };
 
         try {
-            // 1. Corte de Pelo (25 min) -> spacing 25 min on 15-min grid: 07:00, 07:30, 08:00, 08:30, 10:30, 11:15 (11:00 booked)
+            // The 25-minute service uses the full window and keeps the 11:00 block closed.
             const corteSlots = await apiService.getAvailableSlots('2099-12-11', 1, 1);
-            assert.deepEqual(corteSlots, ['07:00', '07:30', '08:00', '08:30', '10:30', '11:15']);
+            assert.deepEqual(corteSlots, ['07:00', '07:25', '07:50', '08:15', '10:30', '11:15']);
 
-            // 2. Barba (12 min) -> spacing 15 min (deduplicated 07:00, 07:15...)
+            // Suggestions follow the service duration even when the grid has duplicates.
             const barbaSlots = await apiService.getAvailableSlots('2099-12-11', 1, 2);
-            assert.deepEqual(barbaSlots.slice(0, 6), ['07:00', '07:15', '07:30', '07:45', '08:00', '08:15']);
+            assert.deepEqual(barbaSlots.slice(0, 6), ['07:00', '07:12', '07:24', '07:36', '07:48', '08:00']);
 
-            // 3. Cejas (5 min) -> spacing 15 min
             const cejasSlots = await apiService.getAvailableSlots('2099-12-11', 1, 3);
-            assert.equal(cejasSlots.length, 13);
+            assert.equal(cejasSlots.length, 37);
 
-            // 4. Multi-service Corte + Barba (25 + 12 = 37 min -> needs 3 contiguous 15-min blocks, 45-min spacing)
-            // 08:30 only has 08:30,08:45 (missing 09:00 -> rejected); 10:30 needs 10:30,10:45,11:00 (11:00 booked -> rejected); 11:15 needs 11:15,11:30,11:45 (11:45 lunch -> rejected)
+            // The 37-minute combination only fits in the morning window.
             const comboSlots = await apiService.getAvailableSlots('2099-12-11', 1, 2, { servicioIds: [2, 1] });
             assert.equal(lastQueriedServiceId, 1); // longest duration service (25 min) queried first
-            assert.deepEqual(comboSlots, ['07:00', '07:45']);
+            assert.deepEqual(comboSlots, ['07:00', '07:37', '08:14']);
         } finally {
             global.fetch = originalFetch;
             apiService.branchId = origBranchId;
             apiService.tenantId = origTenantId;
             apiService._servicesCache = origServicesCache;
         }
+    });
+
+    it('suggests the exact end of appointments and fits off-grid bookings into gaps', async (t) => {
+        const fecha = '2099-12-12';
+        const client = new apiService.constructor();
+        client.branchId = 1;
+        t.mock.method(client, 'listarServicios', async () => [
+            { id: 1, nombre: 'Corte de Pelo', duracion: 25 },
+            { id: 2, nombre: 'Barba', duracion: 15 },
+            { id: 3, nombre: 'Cejas', duracion: 5 }
+        ]);
+        t.mock.method(client, 'listarProfissionaisDisponiveis', async () => [{ id: 7, name: 'Vitor' }]);
+
+        const starts = ['14:15', '14:30', '14:45', '15:00', '15:15', '16:30', '16:45', '17:00', '17:15'];
+        let professionalBlocked = false;
+        const pages = [
+            [
+                { hora_inicio: '14:00:00', hora_fin: '14:25:00', estado: 'pendiente' },
+                { hora_inicio: '15:30:00', hora_fin: '16:15:00', estado: 'confirmada' }
+            ],
+            [
+                { hora_inicio: '16:15:00', hora_fin: '16:40:00', estado: 'pendiente' },
+                { hora_inicio: '17:00:00', hora_fin: '17:25:00', estado: 'cancelada' }
+            ]
+        ];
+        t.mock.method(client, '_fetchWithTimeout', async (url) => {
+            const { pathname, searchParams } = new URL(url);
+            if (pathname.endsWith('/agenda/disponibilidad')) {
+                return { success: true, data: { disponibilidad: [{
+                    fecha,
+                    slots: starts.map((time) => {
+                        const booked = time === '16:30';
+                        const blocked = time === '14:45' && professionalBlocked;
+                        return {
+                            hora_inicio: `${time}:00`,
+                            disponible: !booked && !blocked,
+                            motivo_no_disponible: booked ? 'Ya existe una cita en este horario'
+                                : blocked ? 'Bloqueo de agenda' : null
+                        };
+                    })
+                }] } };
+            }
+            assert.match(pathname, /\/agenda\/reporte-diario$/);
+            assert.equal(searchParams.get('profesional_id'), '7');
+            const page = Number(searchParams.get('page'));
+            return {
+                success: true,
+                data: { fecha, citas: pages[page - 1] },
+                pagination: { has_next: page < pages.length }
+            };
+        });
+
+        for (const servicioIds of [[1, 2], [1, 2, 3]]) {
+            assert.deepEqual(await client.getAvailableSlots(fecha, 7, 1, { servicioIds }), ['14:25', '16:40']);
+        }
+
+        const combo = { servicioIds: [1, 2, 3], includeAllStarts: true };
+        pages[0].push({ hora_inicio: '15:10:00', hora_fin: '15:30:00', estado: 'confirmada' });
+        assert.deepEqual(await client.getAvailableSlots(fecha, 7, 1, combo),
+            ['14:25', '16:40', '16:41', '16:42', '16:43', '16:44', '16:45']);
+        professionalBlocked = true;
+        assert.deepEqual(await client.getAvailableSlots(fecha, 7, 1, { servicioIds: [1, 2, 3] }), ['16:40']);
+        professionalBlocked = false;
+
+        const create = t.mock.method(client, 'addAppointment', async (appointment) => {
+            assert.equal(appointment.Horario, '14:25');
+            assert.deepEqual(appointment.ServicioIds, [1, 2, 3]);
+            return { success: true, id_agendamento: 1425 };
+        });
+        const booking = {
+            cliente_nome: 'Cliente Teste', profesional_id: 7, servicio_id: 1,
+            servicios_ids: [1, 2, 3], fecha, hora_inicio: '14:15'
+        };
+        const deps = {
+            phone: '595981000096', apiService: client, requireBookingConfirmation: false, telegramAlert: { send: async () => {} }
+        };
+        const result = await aiService.executeTool('crear_reserva', booking, deps);
+        assert.equal(result.reason, 'validation_error');
+        const pending = await aiService.executeTool('crear_reserva', { ...booking, hora_inicio: '14:25' }, {
+            ...deps, lang: 'pt', sessionService, requireBookingConfirmation: true
+        });
+        assert.equal(pending.summary.hora_inicio, '14:25');
+        assert.equal(create.mock.callCount(), 0);
+
+        const confirmed = await flowController.handleMessage(
+            { from: `${deps.phone}@s.whatsapp.net`, body: 'Sim, confirmo', isGroupMsg: false },
+            {
+                ...deps, sessionService, guardrailService, debounceService, aiService,
+                whatsapp: { sendText: async () => true },
+                reminderService: { scheduleReminder: async () => {} }
+            }
+        );
+        assert.equal(confirmed.status, 'booking_confirmed');
+        assert.equal(create.mock.callCount(), 1);
+    });
+
+    it('rechecks 14:15 for corte e barba and reports the actual type of booking conflict', async (t) => {
+        const phone = '595981000096';
+        const fecha = '2099-12-12';
+        const serviceIds = [1, 2];
+        const client = new apiService.constructor();
+        client.branchId = 1;
+        client.tenantId = 'booking-conflict-test';
+        t.mock.method(client, 'listarServicios', async () => [
+            { id: 1, nombre: 'Corte de Pelo', duracion: 25 },
+            { id: 2, nombre: 'Barba', duracion: 12 }
+        ]);
+        t.mock.method(client, 'listarProfissionaisDisponiveis', async () => [{ id: 7, name: 'Vitor' }]);
+
+        let firstSlotFree = false;
+        t.mock.method(client, '_fetchWithTimeout', async (url) => {
+            if (new URL(url).pathname.endsWith('/agenda/reporte-diario')) {
+                return { success: true, data: { fecha, citas: [] } };
+            }
+            return {
+                success: true,
+                data: {
+                    disponibilidad: [{
+                        fecha,
+                        slots: ['14:00', '14:15', '14:30', '14:45', '15:00'].map((time, i, times) => ({
+                            hora_inicio: `${time}:00`,
+                            hora_fin: `${times[i + 1] || '15:15'}:00`,
+                            disponible: i > 0 || firstSlotFree
+                        }))
+                    }]
+                }
+            };
+        });
+        const responses = [
+            Response.json({ error: 'PROFESIONAL_NOT_AVAILABLE' }, { status: 409 }),
+            Response.json({ error: { code: 'OTHER_CONFLICT' } }, { status: 409 }),
+            Response.json({ error: { code: 'SLOT_ALREADY_BOOKED' } }, { status: 409 }),
+            Response.json({ success: true, data: { cita_id: 1415 } }, { status: 201 })
+        ];
+        const create = t.mock.method(global, 'fetch', async (url, options) => {
+            assert.match(url, /\/agenda\/reserva$/);
+            assert.equal(options.method, 'POST');
+            assert.equal(JSON.parse(options.body).hora_inicio, '14:15:00');
+            return responses.shift();
+        });
+
+        await sessionService.upsertCustomer(phone, { preferred_lang: 'pt' });
+        const deps = {
+            apiService: client, sessionService, guardrailService, debounceService, aiService,
+            whatsapp: { sendText: async () => true },
+            reminderService: { scheduleReminder: async () => {} },
+            telegramAlert: { send: async () => {} }
+        };
+        const booking = {
+            cliente_nome: 'Cliente Teste', profesional_id: 7, servicio_id: 1,
+            servicios_ids: serviceIds, fecha, hora_inicio: '14:15'
+        };
+        for (const expected of [
+            /agenda de \*Vitor\* está indisponível/,
+            /Não foi possível reservar o horário/,
+            /horário \*14:15\*.*já está reservado/,
+            /Agendamento confirmado/
+        ]) {
+            firstSlotFree = false;
+            assert.deepEqual(await client.getAvailableSlots(fecha, 7, 1, { servicioIds: serviceIds }), ['14:15']);
+            const pending = await aiService.executeTool('crear_reserva', booking, {
+                ...deps, phone, lang: 'pt', requireBookingConfirmation: true
+            });
+            assert.equal(pending.pending_confirmation, true);
+
+            firstSlotFree = true;
+            assert.deepEqual(await client.getAvailableSlots(fecha, 7, 1, { servicioIds: serviceIds }), ['14:00', '14:37']);
+            const result = await flowController.handleMessage(
+                { from: `${phone}@s.whatsapp.net`, body: 'Sim, confirmo', isGroupMsg: false },
+                deps
+            );
+            assert.match(result.reply, expected);
+        }
+        assert.equal(create.mock.callCount(), 4);
     });
 
     it('aiService forwards servicios_ids to consultar_disponibilidad and combines names in crear_reserva', async () => {

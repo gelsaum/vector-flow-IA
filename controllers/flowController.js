@@ -46,8 +46,18 @@ function formatBookingConfirmedReply(lang, booking, res) {
 function formatBookingUnavailableReply(lang, booking, res) {
     if (res?.reason === 'taken') {
         return lang === 'pt'
-            ? `⚠️ O horário *${booking.hora_inicio}* em *${booking.fecha}* acabou de ser reservado por outro cliente. Qual outro horário você prefere?`
-            : `⚠️ El horario *${booking.hora_inicio}* del *${booking.fecha}* acaba de ser reservado por otro cliente. ¿Qué otro horario prefieres?`;
+            ? `⚠️ O horário *${booking.hora_inicio}* em *${booking.fecha}* já está reservado. Qual outro horário você prefere?`
+            : `⚠️ El horario *${booking.hora_inicio}* del *${booking.fecha}* ya está reservado. ¿Qué otro horario prefieres?`;
+    }
+    if (res?.reason === 'professional_unavailable') {
+        return lang === 'pt'
+            ? `⚠️ A agenda de *${booking.profesional_nome}* está indisponível para essa reserva às *${booking.hora_inicio}* em *${booking.fecha}*. Qual outro horário você prefere?`
+            : `⚠️ La agenda de *${booking.profesional_nome}* no está disponible para esta cita a las *${booking.hora_inicio}* del *${booking.fecha}*. ¿Qué otro horario prefieres?`;
+    }
+    if (res?.reason === 'booking_conflict') {
+        return lang === 'pt'
+            ? `⚠️ Não foi possível reservar o horário das *${booking.hora_inicio}* em *${booking.fecha}*. Você quer consultar outro horário?`
+            : `⚠️ No se pudo reservar el horario de las *${booking.hora_inicio}* del *${booking.fecha}*. ¿Quieres consultar otro horario?`;
     }
     return lang === 'pt'
         ? `⚠️ Não foi possível confirmar esse horário (${res?.message || 'dados inválidos'}). Qual ajuste você gostaria de fazer?`
@@ -374,7 +384,7 @@ class FlowController {
 
                                 const replyText = saveRes?.success
                                     ? formatBookingConfirmedReply(finalLang, pending, saveRes)
-                                    : (saveRes?.reason === 'taken' || saveRes?.reason === 'validation_error'
+                                    : (['taken', 'validation_error', 'professional_unavailable', 'booking_conflict'].includes(saveRes?.reason)
                                         ? formatBookingUnavailableReply(finalLang, pending, saveRes)
                                         : msgs.getLocalized(finalLang, saveRes?.reason === 'needs_review' ? 'APPOINTMENT_REVIEW' : 'API_ERROR'));
 

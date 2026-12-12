@@ -106,7 +106,9 @@ class WaitlistService {
             for (const service of eligibleServices) {
                 const key = JSON.stringify([entry.desired_date, professional.id, service.id]);
                 if (!lookup.has(key)) {
-                    lookup.set(key, api.getAvailableSlots(entry.desired_date, professional.id, service.id).catch(() => []));
+                    lookup.set(key, api.getAvailableSlots(entry.desired_date, professional.id, service.id, {
+                        requireVerified: true, includeAllStarts: true
+                    }).catch(() => []));
                 }
                 const slots = await lookup.get(key);
                 const time = slots.find((slot) => {

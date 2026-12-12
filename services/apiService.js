@@ -7,6 +7,7 @@ const mutationStore = require('./erpMutationStore');
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MUTATION_REVIEW = { success: false, reason: 'needs_review' };
+const BOOKED_SLOT_REASON = 'Ya existe una cita en este horario';
 
 class ApiService {
     constructor() {
@@ -202,12 +203,13 @@ class ApiService {
     }
 
     _parseTimeToMinutes(timeStr) {
-        const match = String(timeStr || '').trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+        const match = String(timeStr || '').trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
         if (!match) return null;
         const h = Number(match[1]);
         const m = Number(match[2]);
-        if (h > 23 || m > 59) return null;
-        return (h * 60) + m;
+        const s = Number(match[3] || 0);
+        if (h > 23 || m > 59 || s > 59) return null;
+        return (h * 60) + m + (s / 60);
     }
 
     _formatMinutesToHHMM(totalMinutes) {
@@ -245,66 +247,68 @@ class ApiService {
         return {
             ids: uniqueIds,
             primaryServiceId: longestServiceId || fallbackPrimary,
-            totalDurationMinutes: totalDuration > 0 ? totalDuration : 40,
-            isMultiService: uniqueIds.length > 1
+            totalDurationMinutes: totalDuration > 0 ? Math.ceil(totalDuration) : 40
         };
     }
 
-    _filterDaySlotsByDuration(daySlots, { isToday, currentAsuncionMinutes, totalDurationMinutes, isMultiService }) {
-        const slotStatusByMinute = new Map();
-        let slotStepMinutes = 15;
-        let stepResolved = false;
+    _filterDaySlotsByDuration(daySlots, {
+        isToday, currentAsuncionMinutes, totalDurationMinutes, includeAllStarts, occupiedIntervals
+    }) {
+        const dayMinutes = 24 * 60;
+        const lunchLastStart = 11 * 60 + 30;
+        const afternoonStart = 13 * 60 + 15;
+        const slots = daySlots.map((slot) => ({
+            start: this._parseTimeToMinutes(slot?.hora_inicio),
+            end: this._parseTimeToMinutes(slot?.hora_fin),
+            available: slot?.disponible === true,
+            reason: slot?.motivo_no_disponible
+        })).filter(({ start }) => start !== null);
+        const lastStart = Math.max(...slots.map(({ start }) => start));
+        const gridStep = slots.find(({ start, end }) => end !== null && end > start && end - start <= 120);
+        const slotStepMinutes = gridStep ? gridStep.end - gridStep.start : 15;
+        const openMinutes = new Uint8Array(dayMinutes);
+        const blockedMinutes = new Uint8Array(dayMinutes);
 
-        for (const slot of daySlots || []) {
-            const startMin = this._parseTimeToMinutes(slot?.hora_inicio);
-            if (startMin === null) continue;
-            if (!stepResolved && slot?.hora_fin) {
-                const endMin = this._parseTimeToMinutes(slot.hora_fin);
-                if (endMin !== null && endMin > startMin && (endMin - startMin) <= 120) {
-                    slotStepMinutes = endMin - startMin;
-                    stepResolved = true;
-                }
+        for (const slot of slots) {
+            // Serviços curtos podem vir como pontos da grade, com um ponto final sem duração.
+            if (slot.start === lastStart && slot.end === slot.start && slot.available) continue;
+            const end = slot.end > slot.start ? slot.end : Math.min(dayMinutes, slot.start + slotStepMinutes);
+            // O relatório exato só substitui um bloqueio da grade explicado por uma cita sobreposta.
+            const bookedInReport = slot.reason === BOOKED_SLOT_REASON && occupiedIntervals.some(
+                ([busyStart, busyEnd]) => slot.start < busyEnd && end > busyStart
+            );
+            if (slot.start > lunchLastStart && slot.start < afternoonStart) continue;
+            const blockEnd = slot.start <= lunchLastStart ? Math.min(end, lunchLastStart + slotStepMinutes) : end;
+            if (slot.available || bookedInReport) {
+                openMinutes.fill(1, Math.ceil(slot.start), Math.floor(blockEnd));
+            } else {
+                blockedMinutes.fill(1, Math.floor(slot.start), Math.ceil(blockEnd));
             }
-            const prev = slotStatusByMinute.get(startMin);
-            slotStatusByMinute.set(startMin, prev === false ? false : Boolean(slot.disponible));
+        }
+        for (const [start, end] of occupiedIntervals) {
+            blockedMinutes.fill(1, Math.floor(start), Math.ceil(end));
         }
 
-        const availableMinutes = [...slotStatusByMinute.entries()]
-            .filter(([mins, available]) => {
-                if (!available) return false;
-                if (isToday && mins <= currentAsuncionMinutes) return false;
-                // Filtro de Horário de Almoço: Bloquear entre 11:31 e 13:14
-                if (mins > 690 && mins < 795) return false;
-                return true;
-            })
-            .map(([mins]) => mins)
-            .sort((a, b) => a - b);
-
-        const availableSet = new Set(availableMinutes);
-        const blocksNeeded = isMultiService ? Math.max(1, Math.ceil(totalDurationMinutes / slotStepMinutes)) : 1;
-        const candidates = blocksNeeded > 1
-            ? availableMinutes.filter((start) => {
-                for (let k = 0; k < blocksNeeded; k++) {
-                    if (!availableSet.has(start + (k * slotStepMinutes))) return false;
-                }
-                return true;
-            })
-            : availableMinutes;
-
-        const spacingMinutes = Math.max(slotStepMinutes, totalDurationMinutes);
-        const availableTimes = [];
-        let lastAddedMinutes = -1000;
-        for (const mins of candidates) {
-            if (mins >= lastAddedMinutes + spacingMinutes) {
-                availableTimes.push(this._formatMinutesToHHMM(mins));
-                lastAddedMinutes = mins;
+        const consecutiveFreeMinutes = new Uint16Array(dayMinutes + 1);
+        for (let minute = dayMinutes - 1; minute >= 0; minute--) {
+            if (openMinutes[minute] && !blockedMinutes[minute]) {
+                consecutiveFreeMinutes[minute] = 1 + consecutiveFreeMinutes[minute + 1];
             }
+        }
+
+        const availableTimes = [];
+        const earliestStart = isToday ? currentAsuncionMinutes + 1 : 0;
+        for (let start = earliestStart; start < dayMinutes;) {
+            const fits = consecutiveFreeMinutes[start] >= totalDurationMinutes
+                && (start <= lunchLastStart || start >= afternoonStart);
+            if (fits) availableTimes.push(this._formatMinutesToHHMM(start));
+            start += fits && !includeAllStarts ? totalDurationMinutes : 1;
         }
         return availableTimes;
     }
 
     async getAvailableSlots(dateStr, employeeId, servicioId = null, options = {}) {
-        const { requireVerified = false, servicioIds = null } = options || {};
+        const { requireVerified = false, servicioIds = null, includeAllStarts = false } = options || {};
         if (!this.branchId) await this.init();
         if (!this.branchId) {
             if (requireVerified) throw new Error('Agenda indisponível');
@@ -318,7 +322,7 @@ class ApiService {
 
         const { apiDate } = normalized;
         const asuncionNow = getAsuncionDateTimeParts();
-        const { primaryServiceId, totalDurationMinutes, isMultiService } =
+        const { primaryServiceId, totalDurationMinutes } =
             await this._resolveRequestedServicesDuration(resolvedServiceId, servicioIds);
 
         try {
@@ -341,6 +345,23 @@ class ApiService {
             }
             if (jsonData.success && days?.length > 0) {
                 const daySlots = (requireVerified ? requestedDay : days[0]).slots || [];
+                if (!daySlots.some((slot) => slot?.disponible || slot?.motivo_no_disponible === BOOKED_SLOT_REASON)) return [];
+                const report = await this.getReporteDiario(apiDate, {
+                    professionalId: safeEmpId,
+                    requireVerified: true
+                });
+                const occupiedIntervals = [];
+                for (const cita of report) {
+                    if (cita.estado === 'cancelada') continue;
+                    const professionalId = cita.profesional?.id ?? cita.profesional_id;
+                    if (professionalId != null && Number(professionalId) !== safeEmpId) continue;
+                    const start = this._parseTimeToMinutes(cita.hora_inicio);
+                    const end = this._parseTimeToMinutes(cita.hora_fin);
+                    if (start === null || end === null || end <= start) {
+                        throw new Error('Horário de atendimento inconclusivo no relatório diário');
+                    }
+                    occupiedIntervals.push([start, end]);
+                }
                 const isToday = apiDate === asuncionNow.dateStr;
                 const currentAsuncionMinutes = (asuncionNow.hour * 60) + asuncionNow.minute;
 
@@ -348,7 +369,8 @@ class ApiService {
                     isToday,
                     currentAsuncionMinutes,
                     totalDurationMinutes,
-                    isMultiService
+                    includeAllStarts,
+                    occupiedIntervals
                 });
             }
             return [];
@@ -482,8 +504,10 @@ class ApiService {
                     details.phone, prior.result.id_agendamento, details.apiDate
                 );
                 if (!cancelled) return MUTATION_REVIEW;
-                const slots = await this.getAvailableSlots(details.apiDate, details.employeeId, details.serviceId);
-                if (!slots.includes(details.horaInicio.slice(0, 5))) return { success: false, reason: 'taken' };
+                const slots = await this.getAvailableSlots(details.apiDate, details.employeeId, details.serviceId, {
+                    requireVerified: true, includeAllStarts: true, servicioIds: appointmentData.ServicioIds
+                });
+                if (!slots.includes(details.horaInicio.slice(0, 5))) return { success: false, reason: 'booking_conflict' };
                 await mutationStore.clear(key, prior.claim_token);
             }
             return await this._executeMutation({
@@ -542,12 +566,22 @@ class ApiService {
                 jsonData = {};
             }
 
-            if (response.status === 409 || ([400, 422].includes(response.status)
-                && (jsonData.error?.code === 'SLOT_ALREADY_BOOKED' || jsonData.error === 'SLOT_ALREADY_BOOKED'))) {
+            const error = jsonData?.error;
+            const errorCode = typeof error === 'string' ? error : error?.code;
+            if ([400, 409, 422].includes(response.status) && errorCode === 'SLOT_ALREADY_BOOKED') {
                 return {
                     success: false,
                     reason: 'taken',
                     message: jsonData.error?.message || jsonData.message || 'Horario ya ocupado'
+                };
+            }
+
+            if (response.status === 409) {
+                const professionalUnavailable = errorCode === 'PROFESIONAL_NOT_AVAILABLE';
+                return {
+                    success: false,
+                    reason: professionalUnavailable ? 'professional_unavailable' : 'booking_conflict',
+                    message: /^[A-Z][A-Z0-9_]{0,79}$/.test(errorCode || '') ? errorCode : 'HTTP 409'
                 };
             }
 
@@ -627,9 +661,12 @@ class ApiService {
         }
     }
 
-    async getReporteDiario(fecha) {
+    async getReporteDiario(fecha, { professionalId, requireVerified = false } = {}) {
         if (!this.branchId) await this.init();
-        if (!this.branchId) return [];
+        if (!this.branchId) {
+            if (requireVerified) throw new Error('Agenda indisponível');
+            return [];
+        }
         const allCitas = [];
         let page = 1;
         const maxPages = 10;
@@ -641,10 +678,13 @@ class ApiService {
                     page: String(page),
                     page_size: '50'
                 });
+                if (professionalId) params.set('profesional_id', String(professionalId));
                 const jsonData = await this._fetchWithTimeout(
                     `${this._getBaseUrl()}/agenda/reporte-diario?${params}`
                 );
-                if (!jsonData.success || !jsonData.data || !Array.isArray(jsonData.data.citas)) {
+                if (!jsonData?.success || !Array.isArray(jsonData.data?.citas)
+                    || (requireVerified && jsonData.data.fecha && jsonData.data.fecha !== fecha)) {
+                    if (requireVerified) throw new Error('Resposta do relatório diário inconclusiva');
                     break;
                 }
                 const reportDate = jsonData.data.fecha || fecha;
@@ -656,8 +696,10 @@ class ApiService {
                 }
                 page++;
             }
+            if (requireVerified && page > maxPages) throw new Error('Relatório diário incompleto');
             return allCitas;
         } catch (error) {
+            if (requireVerified) throw error;
             console.error('[ApiService] Erro ao buscar reporte diario:', error.message);
             return allCitas;
         }
