@@ -2587,6 +2587,201 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.equal(create.mock.callCount(), 4);
     });
 
+    it('suggests a repeated booking combination for the same customer and respects a different request', async (t) => {
+        const phone = '595981000132';
+        const client = new apiService.constructor();
+        client.branchId = 1;
+        client.tenantId = 'usual-booking-test';
+        const assistant = new aiService.constructor();
+        let nextId = 7300;
+        const create = t.mock.method(client, '_createAppointment', async (appointment) => {
+            if (appointment.Horario === '15:00') return { success: false, reason: 'taken' };
+            return { success: true, id_agendamento: ++nextId };
+        });
+        t.mock.method(client, '_fetchWithTimeout', async (url) => new URL(url).pathname.endsWith('/agenda/reservas')
+            ? { success: true, data: { citas: [] } }
+            : { success: true });
+        t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+        t.mock.method(assistant, '_getModelsForProvider', () => ['test-model']);
+        const useAi = t.mock.method(assistant, '_runGeminiLoop', async () => 'Qual dia você prefere?');
+        const catalog = {
+            services: [
+                { id: 1, nombre: 'Corte de Pelo' },
+                { id: 2, nombre: 'Barba' },
+                { id: 3, nombre: 'Cejas' }
+            ],
+            professionals: [{ id: 7, name: 'Vitor Gonzalves' }, { id: 8, name: 'Yuri Cassiano' }]
+        };
+        const context = { apiService: client, sessionService };
+        const ask = (text, overrides = {}) => assistant.processTurn({ phone, text, catalog, context, lang: 'pt', ...overrides });
+        const booking = {
+            Data: '2099-12-12', Horario: '14:25', Cliente_Telefone: phone, Cliente_Nome: 'Cliente',
+            EmployeeId: 7, ServicioId: 1, ServicioIds: [1, 2]
+        };
+
+        await sessionService.upsertCustomer(phone, { total_appointments: 8, preferred_pro_id: 7, preferred_service_id: 1 });
+        assert.equal((await ask('Quero agendar um horário')).provider, 'gemini');
+        const first = await client.addAppointment(booking, { operationId: 'usual-booking-first' });
+        assert.equal((await client.addAppointment(booking, { operationId: 'usual-booking-first' })).replayed, true);
+        assert.equal((await client.addAppointment({ ...booking, Horario: '15:00' })).reason, 'taken');
+        assert.equal((await ask('Quero agendar um horário')).provider, 'gemini');
+
+        await client.addAppointment({ ...booking, Data: '2099-12-13', ServicioIds: [2, 1] });
+        await client.addAppointment({ ...booking, Data: '2099-12-14', EmployeeId: 8, ServicioIds: [1, 3] });
+        assert.equal(create.mock.callCount(), 4);
+
+        const suggestion = await ask('Oi, quero marcar um horário');
+        assert.equal(suggestion.provider, 'direct');
+        assert.match(suggestion.reply, /Vai ser o de sempre, \*Corte de Cabelo e Barba\* com \*Vitor Gonzalves\*/);
+        assert.match((await ask('Quiero agendar un turno', { lang: 'es' })).reply, /Corte de Pelo y Barba\* con \*Vitor Gonzalves/);
+        assert.equal((await ask('Quero só sobrancelha com Yuri')).provider, 'gemini');
+        assert.match(useAi.mock.calls.at(-1).arguments[2], /Pedido habitual.+\[id=1\].+\[id=2\].+\[id=7\]/);
+        assert.equal((await ask('Quero agendar', { phone: '595981000133' })).provider, 'gemini');
+        const incompleteCatalog = { ...catalog, services: catalog.services.filter(({ id }) => id !== 2) };
+        assert.equal((await ask('Quero agendar', { catalog: incompleteCatalog })).provider, 'gemini');
+
+        await sessionService.addHistory(phone, 'assistant', suggestion.reply);
+        assert.equal((await ask('Sim')).provider, 'gemini');
+        assert.equal(useAi.mock.calls.at(-1).arguments[3].requireBookingConfirmation, true);
+        assert.equal(create.mock.callCount(), 4);
+
+        assert.equal(await client.cancelarCitaPorId(first.id_agendamento), true);
+        assert.equal(await sessionService.getUsualBookingChoice(client.getBookingHistoryScope(), '+595981000132'), null);
+    });
+
+    it('offers a verified habitual appointment and confirms it in two messages without an AI call', async (t) => {
+        const phone = '595981000134';
+        const client = new apiService.constructor();
+        client.branchId = 1;
+        client.tenantId = 'usual-schedule-test';
+        const assistant = new aiService.constructor();
+        const staff = [{ id: 7, name: 'Vitor Gonzalves' }];
+        const services = [{ id: 1, nombre: 'Corte de Pelo' }, { id: 2, nombre: 'Barba' }];
+        t.mock.method(client, 'listarProfissionaisDisponiveis', async () => staff);
+        t.mock.method(client, 'listarServicios', async () => services);
+        const availability = t.mock.method(client, 'getAvailableSlots', async () => ['09:10', '14:10', '14:25', '16:40']);
+        let id = 7400;
+        const create = t.mock.method(client, '_createAppointment', async () => ({ success: true, id_agendamento: ++id }));
+        t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+        t.mock.method(assistant, '_getModelsForProvider', () => ['test-model']);
+        const model = t.mock.method(assistant, '_runGeminiLoop', async () => 'Vamos consultar outro horário.');
+        const deps = {
+            apiService: client, sessionService, guardrailService, debounceService, aiService: assistant,
+            whatsapp: { sendText: async () => true }, reminderService: { scheduleReminder: async () => {} }
+        };
+        const receive = (body) => flowController.handleMessage({ from: `${phone}@s.whatsapp.net`, body, isGroupMsg: false }, deps);
+        const booking = {
+            Horario: '14:25', Cliente_Telefone: phone, Cliente_Nome: 'João da Silva',
+            EmployeeId: 7, ServicioId: 1, ServicioIds: [1, 2]
+        };
+        await sessionService.upsertCustomer(phone, { full_name: booking.Cliente_Nome, preferred_lang: 'pt' });
+        await client.addAppointment({ ...booking, Data: '2099-12-12' });
+        await client.addAppointment({ ...booking, Data: '2099-12-19' });
+
+        const offer = await receive('Quero agendar um horário');
+        assert.equal(offer.provider, 'direct');
+        assert.match(offer.reply, /Vitor Gonzalves.*sábado.*14:25.*Posso confirmar/);
+        const pending = (await sessionService.getSession(phone)).data.pendingBooking;
+        assert.deepEqual(pending.servicios_ids, [1, 2]);
+        assert.equal(availability.mock.callCount(), 1);
+        assert.equal(create.mock.callCount(), 2);
+
+        const confirm = await receive('Sim');
+        assert.equal(confirm.status, 'booking_confirmed');
+        assert.equal(create.mock.callCount(), 3);
+        assert.equal(model.mock.callCount(), 0);
+        assert.equal(availability.mock.callCount(), 2);
+
+        const tomorrow = new Date(`${getAsuncionDateTimeParts().dateStr}T00:00:00Z`);
+        tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+        await sessionService.addHistory(phone, 'assistant', 'Vai ser o de sempre, corte e barba com Vitor? Qual dia e horário você prefere?');
+        const morning = await receive('Amanhã de manhã');
+        assert.equal(morning.provider, 'direct');
+        const morningPending = (await sessionService.getSession(phone)).data.pendingBooking;
+        assert.equal(morningPending.fecha, tomorrow.toISOString().slice(0, 10));
+        assert.equal(morningPending.hora_inicio, '09:10');
+        await sessionService.resetSession(phone);
+
+        const exact = await receive('O de sempre amanhã às 16h40');
+        assert.equal(exact.provider, 'direct');
+        assert.equal((await sessionService.getSession(phone)).data.pendingBooking.hora_inicio, '16:40');
+        await sessionService.resetSession(phone);
+
+        const unavailable = await receive('O de sempre amanhã às 09h20');
+        assert.equal(unavailable.provider, 'gemini');
+        assert.equal((await sessionService.getSession(phone)).step, 'START');
+        assert.equal(create.mock.callCount(), 3);
+        assert.equal(model.mock.callCount(), 1);
+    });
+
+    it('recovers past bookings and the registered name from Urutau for a returning contact', async (t) => {
+        const phone = '595981000135';
+        const client = new apiService.constructor();
+        client.branchId = 1;
+        client.tenantId = 'import-habit-test';
+        const assistant = new aiService.constructor();
+        const staff = [{ id: 7, name: 'Vitor Gonzalves' }];
+        const services = [{ id: 1, nombre: 'Corte de Pelo' }, { id: 2, nombre: 'Barba' }];
+        const today = getAsuncionDateTimeParts().dateStr;
+        const ago = (days) => {
+            const date = new Date(`${today}T00:00:00Z`);
+            date.setUTCDate(date.getUTCDate() - days);
+            return date.toISOString().slice(0, 10);
+        };
+        const historical = (cita_id, days, estado, observaciones) => ({
+            cita_id, fecha: ago(days), hora_inicio: '14:25:00', estado,
+            profesional: { id: 7 }, servicio: { id: 1 }, observaciones
+        });
+        const comboNote = 'Agendado via Bot IA WhatsApp | Tel: +595981000135 | Em: data | Serviços: Corte de Cabelo + Barba';
+        const lookup = t.mock.method(client, '_fetchWithTimeout', async (url) => {
+            const query = new URL(url).searchParams;
+            assert.equal(query.get('telefono'), `+${phone}`);
+            assert.equal(query.get('fecha_desde'), ago(90));
+            assert.equal(query.get('fecha_hasta'), ago(1));
+            assert.equal(query.has('estado'), false);
+            return { success: true, data: {
+                cliente: { nombres: 'João', apellidos: 'da Silva' },
+                citas: [
+                    historical(7500, 91, 'pendiente'),
+                    historical(7501, 14, 'realizada', comboNote),
+                    historical(7502, 7, 'pendiente', comboNote),
+                    historical(7503, 5, 'cancelada', comboNote),
+                    historical(7504, -1, 'confirmada', comboNote),
+                    historical(7505, 2, 'pendiente', 'Serviços: Corte de Cabelo + Barba')
+                ]
+            } };
+        });
+        t.mock.method(client, 'listarProfissionaisDisponiveis', async () => staff);
+        t.mock.method(client, 'listarServicios', async () => services);
+        t.mock.method(client, 'getAvailableSlots', async () => ['14:25']);
+        const create = t.mock.method(client, '_createAppointment', async () => ({ success: true, id_agendamento: 7510 }));
+        t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+        t.mock.method(assistant, '_getModelsForProvider', () => ['test-model']);
+        const model = t.mock.method(assistant, '_runGeminiLoop', async () => 'Qual dia você prefere?');
+        const deps = {
+            apiService: client, sessionService, guardrailService, debounceService, aiService: assistant,
+            whatsapp: { sendText: async () => true }, reminderService: { scheduleReminder: async () => {} }
+        };
+
+        const imported = await client.getCustomerBookingHistory(phone, services);
+        assert.deepEqual(imported.bookings.map(({ appointmentId, serviceIds }) => [appointmentId, serviceIds]), [
+            [7505, [1]], [7502, [1, 2]], [7501, [1, 2]]
+        ]);
+        assert.equal(imported.name, 'João da Silva');
+        assert.equal(await sessionService.getUsualBookingChoice(client.getBookingHistoryScope(), `+${phone}`), null);
+
+        const receive = (body) => flowController.handleMessage({ from: `${phone}@s.whatsapp.net`, body, isGroupMsg: false }, deps);
+        const offer = await receive('Oi, quero agendar');
+        assert.equal(offer.provider, 'direct');
+        assert.match(offer.reply, /Corte de Cabelo e Barba.*Vitor Gonzalves.*14:25.*João da Silva/);
+        assert.equal(create.mock.callCount(), 0);
+        const confirm = await receive('Sim');
+        assert.equal(confirm.status, 'booking_confirmed');
+        assert.equal(create.mock.callCount(), 1);
+        assert.equal(model.mock.callCount(), 0);
+        assert.equal(lookup.mock.callCount(), 1);
+    });
+
     it('aiService forwards servicios_ids to consultar_disponibilidad and combines names in crear_reserva', async () => {
         const phone = '595981000095';
         let capturedArgs = null;

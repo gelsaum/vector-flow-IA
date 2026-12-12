@@ -112,4 +112,4 @@ async function reply(request, { api, lang, loadServices, loadProfessionals }) {
     }
 }
 
-module.exports = { parseRequest, reply };
+module.exports = { parseRequest, reply, matchingDate };

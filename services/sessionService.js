@@ -55,6 +55,19 @@ class SessionService {
                         updated_at INTEGER
                     );
 
+                    CREATE TABLE IF NOT EXISTS CustomerBookingChoices (
+                        scope TEXT NOT NULL,
+                        appointment_id INTEGER NOT NULL,
+                        phone TEXT NOT NULL,
+                        professional_id INTEGER NOT NULL,
+                        service_ids TEXT NOT NULL,
+                        appointment_at TEXT,
+                        booked_at INTEGER NOT NULL,
+                        PRIMARY KEY (scope, appointment_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_customer_booking_choices_recent
+                        ON CustomerBookingChoices(scope, phone, booked_at DESC, appointment_id DESC);
+
                     CREATE TABLE IF NOT EXISTS ConversationHistory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         phone TEXT NOT NULL,
@@ -103,6 +116,10 @@ class SessionService {
                     CREATE INDEX IF NOT EXISTS idx_waitlist_date_notified
                         ON Waitlist(desired_date, notified);
                 `);
+                const bookingColumns = await this.db.all('PRAGMA table_info(CustomerBookingChoices)');
+                if (!bookingColumns.some(({ name }) => name === 'appointment_at')) {
+                    await this.db.exec('ALTER TABLE CustomerBookingChoices ADD COLUMN appointment_at TEXT');
+                }
                 console.info('[SessionService] Base de dados SQLite conectada e tabelas criadas.');
 
                 // Limpeza inicial + periódica a cada 6 horas
@@ -322,6 +339,65 @@ class SessionService {
             return await this.getCustomer(phone);
         } catch (error) {
             console.error('[SessionService Error] Falha ao atualizar cliente:', error);
+            return null;
+        }
+    }
+
+    async recordBookingChoice(choice) {
+        return this.recordBookingChoices([choice]);
+    }
+
+    async recordBookingChoices(choices) {
+        if (!choices.length) return;
+        try {
+            if (!this.db) await this.init();
+            await this.db.run(
+                `INSERT INTO CustomerBookingChoices (scope, appointment_id, phone, professional_id, service_ids, appointment_at, booked_at)
+                 VALUES ${choices.map(() => '(?, ?, ?, ?, ?, ?, ?)').join(', ')}
+                 ON CONFLICT(scope, appointment_id) DO NOTHING`,
+                choices.flatMap(({ scope, appointmentId, phone, professionalId, serviceIds, appointmentAt, bookedAt }) =>
+                    [scope, appointmentId, phone, professionalId, JSON.stringify(serviceIds), appointmentAt, bookedAt ?? Date.now()]
+                )
+            );
+        } catch (error) {
+            console.error('[SessionService] Falha ao registrar preferência de agendamento:', error.message);
+        }
+    }
+
+    async forgetBookingChoice(scope, appointmentId) {
+        try {
+            if (!this.db) await this.init();
+            await this.db.run('DELETE FROM CustomerBookingChoices WHERE scope = ? AND appointment_id = ?', [scope, appointmentId]);
+        } catch (error) {
+            console.error('[SessionService] Falha ao remover preferência de agendamento:', error.message);
+        }
+    }
+
+    async getUsualBookingChoice(scope, phone) {
+        if (!scope || !phone) return null;
+        try {
+            if (!this.db) await this.init();
+            const recent = await this.db.all(
+                `SELECT professional_id, service_ids, appointment_at FROM CustomerBookingChoices
+                 WHERE scope = ? AND phone = ?
+                 ORDER BY booked_at DESC, appointment_id DESC LIMIT 5`,
+                [scope, phone]
+            );
+            const choices = new Map();
+            for (const row of recent) {
+                const key = `${row.professional_id}:${row.service_ids}`;
+                if (!choices.has(key)) choices.set(key, []);
+                choices.get(key).push(row);
+            }
+            const [first, second] = [...choices.values()].sort((a, b) => b.length - a.length);
+            if (!first || first.length < 2 || first.length === second?.length) return null;
+            return {
+                professionalId: first[0].professional_id,
+                serviceIds: JSON.parse(first[0].service_ids),
+                appointmentTimes: first.map(({ appointment_at }) => appointment_at).filter(Boolean)
+            };
+        } catch (error) {
+            console.error('[SessionService] Falha ao consultar preferência de agendamento:', error.message);
             return null;
         }
     }

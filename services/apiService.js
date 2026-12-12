@@ -4,10 +4,15 @@ const telegramAlert = require('./telegramAlert');
 const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
 const { formatProfessionalName } = require('./professionalName');
 const mutationStore = require('./erpMutationStore');
+const sessionService = require('./sessionService');
+const { canonicalServiceKey } = require('./serviceLocalization');
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MUTATION_REVIEW = { success: false, reason: 'needs_review' };
 const BOOKED_SLOT_REASON = 'Ya existe una cita en este horario';
+const BOOKING_HISTORY_LOOKBACK_DAYS = 90;
+const BOOKING_HISTORY_CACHE_MS = 24 * 60 * 60 * 1000;
+const BOOKING_HISTORY_CACHE_SIZE = 1024;
 
 class ApiService {
     constructor() {
@@ -19,6 +24,7 @@ class ApiService {
         this._servicesCache = { data: null, expiresAt: 0 };
         this._configCache = { data: null, expiresAt: 0 };
         this._employeesCache = { data: null, expiresAt: 0 };
+        this._bookingHistoryCache = new Map();
     }
 
     _getBaseUrl() {
@@ -384,6 +390,10 @@ class ApiService {
         return [this._getBaseUrl(), String(this.tenantId || this.headers['X-Tenant-ID'] || ''), String(this.branchId)];
     }
 
+    getBookingHistoryScope() {
+        return this.branchId ? JSON.stringify(this._mutationScope()) : null;
+    }
+
     _scopedOperation(kind, operationId) {
         return operationId ? mutationStore.fingerprint([...this._mutationScope(), kind, String(operationId)]) : null;
     }
@@ -510,7 +520,7 @@ class ApiService {
                 if (!slots.includes(details.horaInicio.slice(0, 5))) return { success: false, reason: 'booking_conflict' };
                 await mutationStore.clear(key, prior.claim_token);
             }
-            return await this._executeMutation({
+            const result = await this._executeMutation({
                 key,
                 kind: 'create',
                 operationId,
@@ -518,6 +528,23 @@ class ApiService {
                 send: () => this._createAppointment(appointmentData, details),
                 reconcile: () => this._reconcileBooking(details)
             });
+            const appointmentId = this._parsePositiveInt(result.id_agendamento);
+            if (result.success && !result.replayed && appointmentId) {
+                const serviceIds = new Set([details.serviceId]);
+                for (const value of Array.isArray(appointmentData.ServicioIds) ? appointmentData.ServicioIds : []) {
+                    const id = this._parsePositiveInt(value);
+                    if (id) serviceIds.add(id);
+                }
+                await sessionService.recordBookingChoice({
+                    scope: this.getBookingHistoryScope(),
+                    appointmentId,
+                    phone: details.phone,
+                    professionalId: details.employeeId,
+                    serviceIds: [...serviceIds].sort((a, b) => a - b),
+                    appointmentAt: `${details.apiDate}T${details.horaInicio.slice(0, 5)}`
+                });
+            }
+            return result;
         } catch (error) {
             console.error('[ApiService] Falha ao verificar agendamento:', error.message);
             return MUTATION_REVIEW;
@@ -661,6 +688,84 @@ class ApiService {
         }
     }
 
+    async getCustomerBookingHistory(phone, services) {
+        const scope = this.getBookingHistoryScope();
+        const normalizedPhone = formatUrutauPhone(phone);
+        if (!scope || !/^\+\d+$/.test(normalizedPhone || '') || !services?.length) return null;
+        const key = JSON.stringify([scope, normalizedPhone]);
+        const cached = this._bookingHistoryCache.get(key);
+        if (cached && Date.now() < cached.expiresAt) return cached.request;
+        this._bookingHistoryCache.delete(key);
+
+        const request = this._fetchCustomerBookingHistory(scope, normalizedPhone, services).catch((error) => {
+            if (error.status === 404) return null;
+            this._bookingHistoryCache.delete(key);
+            console.warn('[ApiService] Falha ao consultar histórico de reservas:', error.status || error.name);
+            return null;
+        });
+        this._bookingHistoryCache.set(key, { request, expiresAt: Date.now() + BOOKING_HISTORY_CACHE_MS });
+        if (this._bookingHistoryCache.size > BOOKING_HISTORY_CACHE_SIZE) {
+            this._bookingHistoryCache.delete(this._bookingHistoryCache.keys().next().value);
+        }
+        return request;
+    }
+
+    async _fetchCustomerBookingHistory(scope, phone, services) {
+        const today = getAsuncionDateTimeParts().dateStr;
+        const end = new Date(`${today}T00:00:00Z`);
+        end.setUTCDate(end.getUTCDate() - 1);
+        const start = new Date(end);
+        start.setUTCDate(start.getUTCDate() - BOOKING_HISTORY_LOOKBACK_DAYS + 1);
+        const fecha_desde = start.toISOString().slice(0, 10);
+        const fecha_hasta = end.toISOString().slice(0, 10);
+        const params = new URLSearchParams({ telefono: phone, fecha_desde, fecha_hasta });
+        const response = await this._fetchWithTimeout(`${this._getBaseUrl()}/agenda/reservas?${params}`);
+        if (!response?.success || !Array.isArray(response.data?.citas)) throw new Error('Resposta de histórico inconclusiva');
+        const customer = response.data.cliente;
+        if (customer?.telefono && formatUrutauPhone(customer.telefono) !== phone) return null;
+
+        const knownServiceIds = new Set(services.map((service) => Number(service.id)));
+        const bookings = [];
+        for (const appointment of response.data.citas) {
+            const { fecha, hora_inicio, estado, observaciones } = appointment;
+            if (!['realizada', 'confirmada', 'pendiente'].includes(estado) || fecha < fecha_desde || fecha > fecha_hasta) continue;
+            const date = this._normalizeDateToApi(fecha);
+            const time = String(hora_inicio || '').slice(0, 5);
+            const appointmentId = this._parsePositiveInt(appointment.cita_id);
+            const professionalId = this._parsePositiveInt(appointment.profesional?.id);
+            const primaryServiceId = this._parsePositiveInt(appointment.servicio?.id);
+            if (!date || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)
+                || !appointmentId || !professionalId || !knownServiceIds.has(primaryServiceId)) continue;
+
+            const appointmentAt = `${date.apiDate}T${time}`;
+            bookings.push({
+                scope, phone, appointmentId, professionalId, appointmentAt,
+                serviceIds: this._historicalServiceIds(primaryServiceId, observaciones, services),
+                bookedAt: Date.parse(`${appointmentAt}:00Z`)
+            });
+        }
+        bookings.sort((a, b) => b.bookedAt - a.bookedAt || b.appointmentId - a.appointmentId);
+        return {
+            name: [customer?.nombres, customer?.apellidos].filter((value) => typeof value === 'string').join(' ').trim(),
+            bookings: bookings.slice(0, 5)
+        };
+    }
+
+    _historicalServiceIds(primaryServiceId, observations, services) {
+        if (typeof observations !== 'string' || !observations.startsWith('Agendado via Bot IA WhatsApp | Tel: ')) {
+            return [primaryServiceId];
+        }
+        const match = observations.match(/ \| Servi(?:ços|cios): ([^|]+)$/i);
+        if (!match) return [primaryServiceId];
+        const ids = match[1].split(' + ').map((name) => {
+            const key = canonicalServiceKey(name);
+            const matching = services.filter((service) => canonicalServiceKey(service.nombre) === key);
+            return matching.length === 1 ? Number(matching[0].id) : null;
+        });
+        if (!ids.includes(primaryServiceId) || ids.some((id) => !this._parsePositiveInt(id))) return [primaryServiceId];
+        return [...new Set(ids)].sort((a, b) => a - b);
+    }
+
     async getReporteDiario(fecha, { professionalId, requireVerified = false } = {}) {
         if (!this.branchId) await this.init();
         if (!this.branchId) {
@@ -723,7 +828,10 @@ class ApiService {
                     body: JSON.stringify({ motivo: String(motivo || '').slice(0, 200) })
                 }
             );
-            if (response?.success === true) return { success: true };
+            if (response?.success === true) {
+                await sessionService.forgetBookingChoice(this.getBookingHistoryScope(), safeId);
+                return { success: true };
+            }
             if (['APPOINTMENT_NOT_FOUND', 'APPOINTMENT_NOT_CANCELABLE', 'CITA_NO_CANCELABLE'].includes(response?.error?.code)) {
                 return { success: false, reason: 'cancel_failed' };
             }
@@ -748,7 +856,10 @@ class ApiService {
                 Number(cita.cita_id) === safeId && cita.estado === 'cancelada'
                 && formatUrutauPhone(cita.cliente?.telefono) === phone
             );
-            if (match) return true;
+            if (match) {
+                await sessionService.forgetBookingChoice(this.getBookingHistoryScope(), safeId);
+                return true;
+            }
             if (!response.pagination?.has_next) return false;
         }
         return false;
