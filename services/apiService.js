@@ -5,6 +5,7 @@ const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
 const { formatProfessionalName } = require('./professionalName');
 const mutationStore = require('./erpMutationStore');
 const sessionService = require('./sessionService');
+const errorLogService = require('./errorLogService');
 const { canonicalServiceKey } = require('./serviceLocalization');
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
@@ -66,6 +67,7 @@ class ApiService {
     }
 
     async _fetchWithTimeout(url, options = {}) {
+        const startedAt = Date.now();
         const controller = new AbortController();
         const id = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
         try {
@@ -83,13 +85,27 @@ class ApiService {
             }
             return await response.json();
         } catch (error) {
+            const durationMs = Date.now() - startedAt;
             if (error.name === 'AbortError') {
                 const timeoutErr = new Error(`Timeout da API após ${this.TIMEOUT_MS}ms`);
-                telegramAlert.send('ERRO API URUTAU', `Timeout ao consultar ${url}`);
+                const { traceId } = await errorLogService.record({
+                    category: 'URUTAU_API',
+                    action: url,
+                    durationMs,
+                    message: timeoutErr.message
+                });
+                telegramAlert.send('ERRO API URUTAU', `Timeout ao consultar ${url}`, { traceId });
                 throw timeoutErr;
             }
+            const { traceId } = await errorLogService.record({
+                category: 'URUTAU_API',
+                action: url,
+                httpStatus: Number.isInteger(error.status) ? error.status : null,
+                durationMs,
+                message: error.status ? `HTTP ${error.status}: ${String(error.body || '').slice(0, 280)}` : error.message
+            });
             if (error.status >= 500) {
-                telegramAlert.send('ERRO API URUTAU', `HTTP ${error.status} em ${url}: ${String(error.body || '').slice(0, 250)}`);
+                telegramAlert.send('ERRO API URUTAU', `HTTP ${error.status} em ${url}: ${String(error.body || '').slice(0, 250)}`, { traceId });
             }
             throw error;
         } finally {
@@ -552,6 +568,7 @@ class ApiService {
     }
 
     async _createAppointment(appointmentData, { apiDate, phone, horaInicio, employeeId, serviceId }) {
+        const startedAt = Date.now();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
         try {
@@ -614,8 +631,17 @@ class ApiService {
 
             if (!response.ok) {
                 console.error(`❌ ERRO HTTP ${response.status} ao salvar agendamento:`, responseText.slice(0, 300));
+                const { traceId } = await errorLogService.record({
+                    category: 'BOOKING',
+                    phone,
+                    action: 'POST /agenda/reserva',
+                    httpStatus: response.status,
+                    durationMs: Date.now() - startedAt,
+                    message: responseText.slice(0, 300),
+                    details: { apiDate, horaInicio, employeeId, serviceId }
+                });
                 if (response.status >= 500) {
-                    telegramAlert.send('ERRO AGENDAMENTO', `HTTP ${response.status}: ${responseText.slice(0, 200)}`);
+                    telegramAlert.send('ERRO AGENDAMENTO', `HTTP ${response.status}: ${responseText.slice(0, 200)}`, { traceId });
                 }
                 return {
                     success: false,
@@ -838,6 +864,12 @@ class ApiService {
             return MUTATION_REVIEW;
         } catch (error) {
             console.error('[ApiService] Erro ao cancelar cita por ID:', error.message);
+            await errorLogService.record({
+                category: 'CANCEL',
+                action: `DELETE /agenda/reserva/${safeId}`,
+                httpStatus: Number.isInteger(error.status) ? error.status : null,
+                message: error.message
+            });
             if ([400, 401, 403, 404, 409, 422, 429].includes(error.status)) {
                 return { success: false, reason: 'cancel_failed' };
             }

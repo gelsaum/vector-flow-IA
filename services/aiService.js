@@ -3,6 +3,7 @@ const defaultSessionService = require('./sessionService');
 const defaultGuardrailService = require('./guardrailService');
 const defaultReminderService = require('./reminderService');
 const defaultTelegramAlert = require('./telegramAlert');
+const errorLogService = require('./errorLogService');
 const msgs = require('../constants/messages');
 const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
 const { getBusinessConfig } = require('./businessConfig');
@@ -436,6 +437,13 @@ REGRAS ESTRITAS:
     }
 
     async _notifyUserActionError(telegramAlert, tipo, { phone, action, reason, detail, summary } = {}) {
+        const { traceId } = await errorLogService.record({
+            category: tipo || 'USER_ACTION',
+            phone,
+            action,
+            message: `${reason || 'error'}: ${detail || 'Sem detalhes'}`,
+            details: summary ? { summary } : null
+        });
         if (!telegramAlert || typeof telegramAlert.send !== 'function') return;
         const lines = [
             `Cliente: ${phone || 'N/A'}`,
@@ -446,7 +454,7 @@ REGRAS ESTRITAS:
         if (summary) lines.push(`Dados: ${summary}`);
         const cooldownKey = `${tipo}:${phone || 'unknown'}:${reason || 'error'}`;
         await Promise.resolve().then(() =>
-            telegramAlert.send(tipo, lines.join('\n'), { cooldownKey, cooldownMs: 30 * 1000 })
+            telegramAlert.send(tipo, lines.join('\n'), { cooldownKey, cooldownMs: 30 * 1000, traceId })
         ).catch(() => {});
     }
 
@@ -1021,6 +1029,12 @@ Customer language hint: ${lang}`;
                 } catch (err) {
                     hadProviderError = true;
                     console.error(`[AiService] Erro no provedor ${provider} (${model}):`, err.message);
+                    await errorLogService.record({
+                        category: 'AI_PROVIDER',
+                        phone,
+                        action: `${provider}:${model}`,
+                        message: err.message
+                    });
                     if (completedMutations.length > 0) {
                         return {
                             reply: this._formatCompletedMutationReply(completedMutations, lang),

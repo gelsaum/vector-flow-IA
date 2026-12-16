@@ -2870,4 +2870,102 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.match(promptPt, /ORDEM OBRIGATÓRIA ANTES DE PASSAR HORÁRIOS/);
         assert.match(promptPt, /LISTA ENXUTA DE HORÁRIOS/);
     });
+
+    it('records structured error logs with secret redaction, attaches traceId to Telegram alerts, and exposes protected GET /admin/logs', async () => {
+        const errorLogService = require('../services/errorLogService');
+        const originalFetch = global.fetch;
+        const origToken = process.env.TELEGRAM_BOT_TOKEN;
+        const origChat = process.env.TELEGRAM_CHAT_ID;
+        const origEnabled = process.env.TELEGRAM_ALERTS_ENABLED;
+        const origAdminToken = process.env.ADMIN_LOGS_TOKEN;
+
+        const r1 = await errorLogService.record({
+            category: 'URUTAU_API',
+            phone: '595981000099',
+            action: 'POST /agenda/reserva',
+            httpStatus: 500,
+            durationMs: 245,
+            message: 'Failed with key sk-1234567890abcdef and ak_live_secret_token_999',
+            details: { bearer: 'Bearer top-secret-jwt' }
+        });
+        assert.match(r1.traceId, /^ERR-[0-9A-F]{6}$/);
+
+        const r2 = await errorLogService.record({
+            category: 'AI_PROVIDER',
+            phone: '595981000088',
+            action: 'deepseek:deepseek-chat',
+            message: 'Timeout'
+        });
+
+        const byTrace = await errorLogService.query({ traceId: r1.traceId });
+        assert.equal(byTrace.length, 1);
+        assert.equal(byTrace[0].httpStatus, 500);
+        assert.equal(byTrace[0].durationMs, 245);
+        assert.doesNotMatch(byTrace[0].message, /sk-1234567890abcdef|ak_live_secret_token_999/);
+        assert.match(byTrace[0].message, /sk-\[REDACTED\]/);
+        assert.match(byTrace[0].message, /ak_live_\[REDACTED\]/);
+        assert.equal(byTrace[0].details.bearer, 'Bearer [REDACTED]');
+
+        const byCat = await errorLogService.query({ category: 'AI_PROVIDER', phone: '595981000088', date: r2.localDate });
+        assert.equal(byCat.length, 1);
+        assert.equal(byCat[0].traceId, r2.traceId);
+
+        process.env.TELEGRAM_BOT_TOKEN = '12345:fake-tg-token';
+        process.env.TELEGRAM_CHAT_ID = '99999';
+        delete process.env.TELEGRAM_ALERTS_ENABLED;
+        let sentBody = null;
+        global.fetch = async (url, opts) => {
+            if (!String(url).includes('api.telegram.org')) {
+                return originalFetch(url, opts);
+            }
+            sentBody = JSON.parse(opts.body);
+            return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        };
+
+        const ws = new webService.constructor({ whatsapp: whatsappService });
+        ws.port = 0;
+        await ws.init();
+        const port = ws.server.address().port;
+
+        try {
+            const ok = await telegramAlert.send('ERRO API URUTAU', 'Timeout teste', { traceId: r1.traceId, cooldownMs: 0 });
+            assert.equal(ok, true);
+            assert.match(sentBody.text, new RegExp(`Trace ID:</b> ${r1.traceId}`));
+
+            // Unauthorized without secret
+            const unauthResp = await fetch(`http://127.0.0.1:${port}/admin/logs`);
+            assert.equal(unauthResp.status, 401);
+
+            // Authorized via webhook secret (when ADMIN_LOGS_TOKEN unset)
+            delete process.env.ADMIN_LOGS_TOKEN;
+            const authResp = await fetch(`http://127.0.0.1:${port}/admin/logs?traceId=${encodeURIComponent(r1.traceId)}`, {
+                headers: { 'x-webhook-secret': process.env.WEBHOOK_SECRET }
+            });
+            assert.equal(authResp.status, 200);
+            const authJson = await authResp.json();
+            assert.equal(authJson.success, true);
+            assert.equal(authJson.count, 1);
+            assert.equal(authJson.logs[0].traceId, r1.traceId);
+
+            // Authorized via dedicated ADMIN_LOGS_TOKEN when set
+            process.env.ADMIN_LOGS_TOKEN = 'admin-logs-secret-123';
+            const wrongTokenResp = await fetch(`http://127.0.0.1:${port}/admin/logs`, {
+                headers: { 'x-webhook-secret': process.env.WEBHOOK_SECRET }
+            });
+            assert.equal(wrongTokenResp.status, 401);
+            const adminResp = await fetch(`http://127.0.0.1:${port}/admin/logs?category=AI_PROVIDER`, {
+                headers: { 'x-admin-token': 'admin-logs-secret-123' }
+            });
+            assert.equal(adminResp.status, 200);
+            const adminJson = await adminResp.json();
+            assert.equal(adminJson.logs[0].traceId, r2.traceId);
+        } finally {
+            await ws.close();
+            global.fetch = originalFetch;
+            process.env.TELEGRAM_BOT_TOKEN = origToken;
+            process.env.TELEGRAM_CHAT_ID = origChat;
+            if (origEnabled === undefined) delete process.env.TELEGRAM_ALERTS_ENABLED; else process.env.TELEGRAM_ALERTS_ENABLED = origEnabled;
+            if (origAdminToken === undefined) delete process.env.ADMIN_LOGS_TOKEN; else process.env.ADMIN_LOGS_TOKEN = origAdminToken;
+        }
+    });
 });

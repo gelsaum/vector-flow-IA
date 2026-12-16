@@ -115,6 +115,26 @@ class SessionService {
                     );
                     CREATE INDEX IF NOT EXISTS idx_waitlist_date_notified
                         ON Waitlist(desired_date, notified);
+
+                    CREATE TABLE IF NOT EXISTS ErrorLogs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        trace_id TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        phone TEXT,
+                        action TEXT,
+                        http_status INTEGER,
+                        duration_ms INTEGER,
+                        message TEXT NOT NULL,
+                        details_json TEXT,
+                        local_date TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_error_logs_created
+                        ON ErrorLogs(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_error_logs_trace
+                        ON ErrorLogs(trace_id);
+                    CREATE INDEX IF NOT EXISTS idx_error_logs_date_cat
+                        ON ErrorLogs(local_date, category);
                 `);
                 const bookingColumns = await this.db.all('PRAGMA table_info(CustomerBookingChoices)');
                 if (!bookingColumns.some(({ name }) => name === 'appointment_at')) {
@@ -158,11 +178,13 @@ class SessionService {
         const sessionCutoff = now - 24 * 60 * 60 * 1000;
         const historyCutoff = now - 30 * 24 * 60 * 60 * 1000;
         const logsCutoff = now - 90 * 24 * 60 * 60 * 1000;
+        const errorLogsCutoff = now - 30 * 24 * 60 * 60 * 1000;
         const waitlistCutoff = now - 7 * 24 * 60 * 60 * 1000;
         try {
             const result = await this.db.run('DELETE FROM UserSessions WHERE lastActivity < ?', sessionCutoff);
             await this.db.run('DELETE FROM ConversationHistory WHERE created_at < ?', historyCutoff);
             await this.db.run('DELETE FROM SecurityLogs WHERE created_at < ?', logsCutoff);
+            await this.db.run('DELETE FROM ErrorLogs WHERE created_at < ?', errorLogsCutoff);
             await this.db.run('DELETE FROM Waitlist WHERE created_at < ? OR notified = 1', waitlistCutoff);
             if (result.changes > 0) {
                 console.info(`[SessionService] 🧹 Limpeza: ${result.changes} sessão(ões) antiga(s) removida(s).`);
@@ -595,6 +617,85 @@ class SessionService {
     async markWaitlistNotified(id) {
         if (!this.db) await this.init();
         await this.db.run('UPDATE Waitlist SET notified = 1 WHERE id = ? AND notified = 2', id);
+    }
+
+    async addErrorLog(entry) {
+        if (!this.db) return false;
+        await this.db.run(
+            `INSERT INTO ErrorLogs
+                (trace_id, category, phone, action, http_status, duration_ms, message, details_json, local_date, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                entry.traceId,
+                entry.category,
+                entry.phone || null,
+                entry.action || null,
+                Number.isInteger(entry.httpStatus) ? entry.httpStatus : null,
+                Number.isInteger(entry.durationMs) ? entry.durationMs : null,
+                entry.message,
+                entry.detailsJson || null,
+                entry.localDate,
+                entry.createdAt || Date.now()
+            ]
+        );
+        return true;
+    }
+
+    async queryErrorLogs({ traceId, category, phone, date, limit = 30 } = {}) {
+        if (!this.db) await this.init();
+        const clauses = [];
+        const params = [];
+
+        if (traceId) {
+            clauses.push('trace_id = ?');
+            params.push(String(traceId).trim().toUpperCase());
+        }
+        if (category) {
+            clauses.push('category = ?');
+            params.push(String(category).trim());
+        }
+        if (phone) {
+            clauses.push('phone = ?');
+            params.push(String(phone).trim());
+        }
+        if (date) {
+            clauses.push('local_date = ?');
+            params.push(String(date).trim());
+        }
+
+        const safeLimit = Math.min(200, Math.max(1, Number.parseInt(limit, 10) || 30));
+        const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        const rows = await this.db.all(
+            `SELECT id, trace_id, category, phone, action, http_status, duration_ms, message, details_json, local_date, created_at
+             FROM ErrorLogs ${whereSql}
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?`,
+            [...params, safeLimit]
+        );
+
+        return (rows || []).map((row) => {
+            let details = null;
+            if (row.details_json) {
+                try {
+                    details = JSON.parse(row.details_json);
+                } catch {
+                    details = row.details_json;
+                }
+            }
+            return {
+                id: row.id,
+                traceId: row.trace_id,
+                category: row.category,
+                phone: row.phone,
+                action: row.action,
+                httpStatus: row.http_status,
+                durationMs: row.duration_ms,
+                message: row.message,
+                details,
+                localDate: row.local_date,
+                createdAt: row.created_at
+            };
+        });
     }
 }
 

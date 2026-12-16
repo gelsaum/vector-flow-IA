@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const defaultWhatsapp = require('./whatsappService');
 const { InvalidWebhookMessageError } = defaultWhatsapp;
 const aiMetrics = require('./aiMetrics');
+const errorLogService = require('./errorLogService');
 
 class WebService {
     constructor({ whatsapp = defaultWhatsapp, inbox = null } = {}) {
@@ -32,6 +33,22 @@ class WebService {
 
     requireWebhookAuth(req, res, next) {
         if (!this.verifyWebhookAuth(req)) return res.status(401).send('Unauthorized');
+        return next();
+    }
+
+    verifyAdminAuth(req) {
+        const adminToken = process.env.ADMIN_LOGS_TOKEN;
+        if (adminToken) {
+            const provided = String(req.get('x-admin-token') || '');
+            const a = Buffer.from(provided, 'utf8');
+            const b = Buffer.from(String(adminToken), 'utf8');
+            return a.length === b.length && crypto.timingSafeEqual(a, b);
+        }
+        return this.verifyWebhookAuth(req);
+    }
+
+    requireAdminAuth(req, res, next) {
+        if (!this.verifyAdminAuth(req)) return res.status(401).send('Unauthorized');
         return next();
     }
 
@@ -65,6 +82,22 @@ class WebService {
         });
 
         this.app.get('/ai/metrics', requireAuth, (req, res) => res.json(aiMetrics.snapshot()));
+
+        const requireAdmin = this.requireAdminAuth.bind(this);
+        this.app.get('/admin/logs', requireAdmin, async (req, res) => {
+            try {
+                const logs = await errorLogService.query({
+                    traceId: req.query.traceId,
+                    category: req.query.category,
+                    phone: req.query.phone,
+                    date: req.query.date,
+                    limit: req.query.limit
+                });
+                return res.json({ success: true, count: logs.length, logs });
+            } catch (error) {
+                return res.status(500).json({ success: false, error: error.message });
+            }
+        });
 
         this.app.post('/webhook', requireAuth, express.json({ limit }), express.urlencoded({
             limit, extended: true

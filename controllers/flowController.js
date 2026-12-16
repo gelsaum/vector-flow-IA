@@ -7,6 +7,7 @@ const debounceService = require('../services/debounceService');
 const aiService = require('../services/aiService');
 const reminderService = require('../services/reminderService');
 const defaultTelegramAlert = require('../services/telegramAlert');
+const errorLogService = require('../services/errorLogService');
 const msgs = require('../constants/messages');
 const { getCanonicalPhone } = require('../services/phoneUtils');
 const { waitlistService } = require('../services/waitlistService');
@@ -201,11 +202,17 @@ class FlowController {
                             await this.notifyWaitlistForDate(freedDate, { sessionService: sess, whatsapp: wa, apiService: api });
                         }
                     } else {
+                        const { traceId } = await errorLogService.record({
+                            category: 'ERRO AO CANCELAR',
+                            phone,
+                            action: 'cancelar_via_lembrete',
+                            message: `${res.reason || 'cancel_failed'} | citaId=${citaId || 'N/A'}`
+                        });
                         await Promise.resolve(
                             tg.send(
                                 'ERRO AO CANCELAR',
                                 `Cliente: ${phone}\nAção: cancelar_via_lembrete\nMotivo: ${res.reason || 'cancel_failed'}\nCita ID: ${citaId || 'N/A'}`,
-                                { cooldownKey: `ERRO AO CANCELAR:${phone}:${res.reason || 'reminder'}`, cooldownMs: 30 * 1000 }
+                                { cooldownKey: `ERRO AO CANCELAR:${phone}:${res.reason || 'reminder'}`, cooldownMs: 30 * 1000, traceId }
                             )
                         ).catch(() => {});
                     }
@@ -476,11 +483,17 @@ class FlowController {
                             if (reliableDelivery && !message.finalAttempt) {
                                 return { status: 'retryable', error: 'Provedores de IA temporariamente indisponíveis' };
                             }
+                            const { traceId } = await errorLogService.record({
+                                category: 'ERRO PROVEDOR IA',
+                                phone,
+                                action: 'processTurn',
+                                message: 'Todos os provedores de IA falharam para a mensagem do cliente.'
+                            });
                             await Promise.resolve(
                                 tg.send(
                                     'ERRO PROVEDOR IA',
                                     `Cliente: ${phone}\nAção: processTurn\nMotivo: Todos os provedores de IA falharam para a mensagem do cliente.`,
-                                    { cooldownKey: `ERRO PROVEDOR IA:${phone}`, cooldownMs: 60 * 1000 }
+                                    { cooldownKey: `ERRO PROVEDOR IA:${phone}`, cooldownMs: 60 * 1000, traceId }
                                 )
                             ).catch(() => {});
                         }
@@ -499,11 +512,17 @@ class FlowController {
                         return { status: 'replied', provider: aiResult?.provider, reply: replyText };
                     } catch (error) {
                         console.error('[FlowController] Erro ao processar turno IA:', error);
+                        const { traceId } = await errorLogService.record({
+                            category: 'ERRO NO ATENDIMENTO',
+                            phone,
+                            action: 'handleMessage',
+                            message: error?.message || String(error)
+                        });
                         await Promise.resolve(
                             tg.send(
                                 'ERRO NO ATENDIMENTO',
                                 `Cliente: ${phone}\nAção: handleMessage\nErro: ${error?.message || String(error)}`,
-                                { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000 }
+                                { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000, traceId }
                             )
                         ).catch(() => {});
                         if (error.code !== 'WHATSAPP_DELIVERY_UNCERTAIN') {
@@ -520,11 +539,17 @@ class FlowController {
         } catch (outerErr) {
             if (outerErr.code === 'WAIT_FOR_PREVIOUS_MESSAGES') return { status: 'deferred' };
             console.error('[FlowController] Erro inesperado em handleMessage:', outerErr);
+            const { traceId } = await errorLogService.record({
+                category: 'ERRO NO ATENDIMENTO',
+                phone,
+                action: 'handleMessage',
+                message: outerErr?.message || String(outerErr)
+            });
             await Promise.resolve(
                 tg.send(
                     'ERRO NO ATENDIMENTO',
                     `Cliente: ${phone}\nAção: handleMessage\nErro: ${outerErr?.message || String(outerErr)}`,
-                    { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000 }
+                    { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000, traceId }
                 )
             ).catch(() => {});
             if (outerErr.code !== 'WHATSAPP_DELIVERY_UNCERTAIN') {

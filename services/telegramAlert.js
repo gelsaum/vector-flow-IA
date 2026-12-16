@@ -38,9 +38,11 @@ class TelegramAlert {
 
         const hora = new Date().toLocaleString('pt-BR', { timeZone: 'America/Asuncion' });
         const { name } = getBusinessConfig();
+        const traceLine = options.traceId ? `<b>Trace ID:</b> ${escapeHtml(options.traceId)}\n` : '';
         const texto = `🚨 <b>ALERTA — ${escapeHtml(name)} Bot</b>\n\n` +
             `<b>Tipo:</b> ${escapeHtml(tipo)}\n` +
-            `<b>Hora:</b> ${escapeHtml(hora)}\n\n` +
+            `<b>Hora:</b> ${escapeHtml(hora)}\n` +
+            `${traceLine}\n` +
             `${escapeHtml(String(mensagem || '').slice(0, 1500))}`;
 
         const controller = new AbortController();
