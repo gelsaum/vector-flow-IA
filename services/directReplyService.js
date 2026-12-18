@@ -25,22 +25,52 @@ function parseRequest(text) {
     return { kind: 'availability', day, service, professional };
 }
 
-function formatPeriodSummary(slots, lang) {
+function periodChoice(text) {
+    const value = normalize(text).replace(/[.!?]+$/, '');
+    if (/^(?:(?:pela|de|por la|a la) )?(?:manha|manana)$/.test(value)) return 'morning';
+    if (/^(?:(?:pela|de|a|por la|a la) )?tarde$/.test(value)) return 'afternoon';
+    return null;
+}
+
+function formatPeriodSummary(slots, lang, selected = null) {
+    const pt = lang === 'pt';
     const morning = slots.filter((s) => s < '12:00');
     const afternoon = slots.filter((s) => s >= '12:00');
-    const isPt = lang === 'pt';
-    const lines = [];
-    if (morning.length > 0) {
-        lines.push(isPt
-            ? `• *Manhã:* ${morning[0]} às ${morning[morning.length - 1]} (${morning.length} opções)`
-            : `• *Mañana:* ${morning[0]} a ${morning[morning.length - 1]} (${morning.length} opciones)`);
+    if (!selected && morning.length && afternoon.length) {
+        return pt
+            ? `Você prefere de *manhã* ou à *tarde*? Tenho estas sugestões\n\n• Manhã às *${morning[0]}*\n• Tarde às *${afternoon[0]}*\n\nSe preferir, pode indicar outro horário.`
+            : `¿Prefieres por la *mañana* o por la *tarde*? Te sugiero\n\n• Mañana a las *${morning[0]}*\n• Tarde a las *${afternoon[0]}*\n\nTambién puedes indicar otra hora.`;
     }
-    if (afternoon.length > 0) {
-        lines.push(isPt
-            ? `• *Tarde:* ${afternoon[0]} às ${afternoon[afternoon.length - 1]} (${afternoon.length} opções)`
-            : `• *Tarde:* ${afternoon[0]} a ${afternoon[afternoon.length - 1]} (${afternoon.length} opciones)`);
+    const am = selected ? selected === 'morning' : morning.length > 0;
+    const times = am ? morning : afternoon;
+    const period = pt ? (am ? 'de manhã' : 'à tarde') : (am ? 'por la mañana' : 'por la tarde');
+    if (!times.length) {
+        const other = (am ? afternoon : morning)[0];
+        if (!other) return pt ? 'Não há mais vagas nesse dia. Quer consultar outro dia?' : 'Ya no hay turnos ese día. ¿Consultamos otro día?';
+        return pt ? `Não há vagas ${period}. Pode ser às *${other}*?` : `No hay turnos ${period}. ¿Te sirve a las *${other}*?`;
     }
-    return lines.join('\n');
+    const ranges = [];
+    for (const time of times) {
+        const last = ranges.at(-1);
+        if (last && minutes(time) === minutes(last.end) + 1) last.end = time;
+        else ranges.push({ start: time, end: time });
+    }
+    const lines = ranges.map(({ start, end }) => start === end ? `• ${start}` : `• ${start} ${pt ? 'às' : 'a'} ${end}`).join('\n');
+    return pt
+        ? `Horários de início ${period}\n${lines}\n\nSugiro *${times[0]}*. Qual horário você prefere?`
+        : `Horarios de inicio ${period}\n${lines}\n\nTe sugiero las *${times[0]}*. ¿Qué hora prefieres?`;
+}
+
+async function replyForPeriod(query, selected, { api, lang, onAvailability }) {
+    try {
+        const slots = await api.getAvailableSlots(query.fecha, query.profesional_id, query.servicio_id, {
+            requireVerified: true, includeAllStarts: true, servicioIds: query.servicios_ids
+        });
+        onAvailability(query);
+        return formatPeriodSummary(slots, lang, selected);
+    } catch {
+        return msgs.getLocalized(lang, 'API_ERROR');
+    }
 }
 
 function matchingDate(day) {
@@ -62,8 +92,9 @@ function exactTime(text) {
 }
 
 // Manter os extremos de cada janela livre, mesmo quando caem fora dos múltiplos de 5.
+const minutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+
 function suggestions(slots, requested) {
-    const minutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
     const choices = slots.filter((time, i) => time === requested || minutes(time) % 5 === 0
         || !i || i === slots.length - 1 || minutes(time) - minutes(slots[i - 1]) > 1
         || minutes(slots[i + 1]) - minutes(time) > 1);
@@ -147,9 +178,9 @@ async function reply(request, { api, lang, loadServices, loadProfessionals, onAv
     const [service] = matchingServices;
     const [professional] = matchingProfessionals;
     try {
-        const slots = suggestions(await api.getAvailableSlots(date, professional.id, service.id, {
+        const slots = await api.getAvailableSlots(date, professional.id, service.id, {
             requireVerified: true, includeAllStarts: true
-        }));
+        });
         onAvailability?.({ fecha: date, profesional_id: professional.id, servicio_id: service.id, servicios_ids: [service.id] });
         const displayService = localizeServiceName(service.nombre, lang);
         const label = `*${displayService}* ${isPt ? 'com' : 'con'} *${professional.name}* ${isPt ? 'em' : 'el'} *${date}*`;
@@ -157,18 +188,11 @@ async function reply(request, { api, lang, loadServices, loadProfessionals, onAv
             return isPt ? `Não há horários disponíveis para ${label}. Quer consultar outro dia?`
                 : `No hay horarios disponibles para ${label}. ¿Quieres consultar otro día?`;
         }
-        if (slots.length > 12) {
-            const summary = formatPeriodSummary(slots, lang);
-            return isPt
-                ? `📅 Temos horários disponíveis para ${label}:\n${summary}\n\nVocê prefere de *manhã*, à *tarde* ou algum horário específico?`
-                : `📅 Tenemos horarios disponibles para ${label}:\n${summary}\n\n¿Prefieres por la *mañana*, por la *tarde* o algún horario específico?`;
-        }
-        const lines = slots.map((slot) => `• ${slot}`).join('\n');
-        return isPt ? `📅 Horários disponíveis para ${label}:\n${lines}\n\nQual horário você prefere?`
-            : `📅 Horarios disponibles para ${label}:\n${lines}\n\n¿Qué horario prefieres?`;
+        return `📅 ${label}\n\n${formatPeriodSummary(slots, lang)}`;
     } catch {
         return msgs.getLocalized(lang, 'API_ERROR');
     }
 }
 
-module.exports = { parseRequest, reply, matchingDate, exactTime, suggestions, replyForTime, unavailableTime };
+module.exports = { parseRequest, reply, matchingDate, exactTime, suggestions, replyForTime, unavailableTime,
+    periodChoice, formatPeriodSummary, replyForPeriod };

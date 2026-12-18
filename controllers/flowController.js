@@ -464,7 +464,11 @@ class FlowController {
                         const onAvailability = (query) => queries.set(JSON.stringify(query), query);
                         const lastQuery = currentSession.step === 'START' ? currentSession.data?.availability
                             : currentSession.step === 'AWAITING_BOOKING_CONFIRMATION' ? currentSession.data?.pendingBooking : null;
-                        const directReply = time && lastQuery
+                        const period = lastQuery && currentSession.step === 'START' && !batch.hasAudio && !batch.images?.length
+                            && directReplyService.periodChoice(userTurnText);
+                        const directReply = period
+                            ? await directReplyService.replyForPeriod(lastQuery, period, { api, lang: finalLang, onAvailability })
+                            : time && lastQuery
                             ? await directReplyService.replyForTime(lastQuery, time, lastQuery.cliente_nome || customer?.full_name, {
                                 api, ai, lang: finalLang, phone, sessionService: sess, onAvailability
                             })

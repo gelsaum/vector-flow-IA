@@ -47,7 +47,7 @@ As operações de agenda e lembretes usam o fuso `America/Asuncion`. Mantenha as
 
 ## Horários e serviços combinados
 
-O bot verifica se todos os minutos do atendimento estão livres para o profissional. A lista de sugestões inclui horários de cinco em cinco minutos e as pontas de cada intervalo livre. Se o cliente digitar um horário como `7:30`, `7h30` ou `07:32`, o bot verifica esse início exato. A reserva passa por nova validação ao confirmar.
+O bot verifica se todos os minutos do atendimento estão livres para o profissional. Quando há vagas de manhã e à tarde, pergunta qual turno o cliente prefere e sugere o primeiro início disponível em cada turno. Ao receber a preferência, consulta a agenda novamente e mostra as faixas de início possíveis, separadas por pausas e reservas. O cliente também pode digitar um horário como `7:30`, `7h30` ou `07:32` para verificar esse início exato. A reserva passa por nova validação ao confirmar.
 
 Na API v1 do Urutau, cada reserva tem um serviço. Para corte de 25 minutos, barba de 15 e sobrancelhas de 5 às 10h, a agenda deve mostrar três reservas consecutivas, das 10h às 10h25, das 10h25 às 10h40 e das 10h40 às 10h45. O prefixo de grupo nas observações vincula as partes. Preserve esse prefixo se editar a agenda manualmente. O WhatsApp usa o primeiro código e envia um único lembrete. Cancelamentos e reagendamentos pelo bot abrangem o grupo.
 

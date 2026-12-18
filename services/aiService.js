@@ -12,7 +12,7 @@ const { localizeServiceName } = require('./serviceLocalization');
 const { parseWaitlistTime } = require('./waitlistService');
 const { recordLlmRequest } = require('./aiMetrics');
 const { parseBookingRequest, bookingSchedule, selectBookingTime } = require('./bookingPreference');
-const { exactTime, suggestions } = require('./directReplyService');
+const { exactTime, suggestions, formatPeriodSummary, periodChoice } = require('./directReplyService');
 
 const MAX_TOOL_ROUNDS = 5;
 const MUTATING_TOOLS = new Set(['crear_reserva', 'cancelar_cita', 'reagendar_cita']);
@@ -205,7 +205,7 @@ REGRAS ESTRITAS:
    - (1) Primeiro confirme quais **serviço(s)** o cliente deseja. Se ele quer agendar e ainda não especificou serviço ou profissional, ofereça o pedido habitual dos DADOS DO CLIENTE em uma pergunta, quando houver. Respeite o pedido atual e pergunte pelos dados faltantes. Aceitar o pedido habitual só confirma os serviços e o profissional. Para gravar a reserva, siga a confirmação de data e horário da regra 5. Se não houver pedido habitual nem serviço escolhido, liste os serviços e pergunte.
    - (2) Depois confirme o **profissional** desejado (se houver mais de 1 no catálogo e ainda não escolheu, liste os profissionais).
    - (3) Só então chame \`consultar_disponibilidad\` enviando TODOS os IDs em \`servicios_ids\` para somar o tempo total.
-9. LISTA ENXUTA DE HORÁRIOS: Se \`consultar_disponibilidad\` retornar mais de 12 horários, NÃO envie todos de uma vez; informe os turnos disponíveis (Manhã/Tarde com horário inicial e final) e pergunte se prefere manhã, tarde ou um horário específico. Só liste os horários exatos do turno escolhido (ou os mais próximos), sempre um por linha com \`• \`.`;
+9. LISTA ENXUTA DE HORÁRIOS: Use respuesta_sugerida da consulta. Se houver vagas de manhã e à tarde, pergunte qual turno prefere e sugira o primeiro horário livre de cada turno. Se já escolheu o turno, mostre apenas as faixas livres desse turno, separando cada pausa, e sugira um início. Se pediu uma hora exata, verifique-a diretamente. Nunca trate uma preferência de turno como confirmação.`;
     }
 
     formatForWhatsApp(text) {
@@ -511,6 +511,9 @@ REGRAS ESTRITAS:
                         profesional_id: proId,
                         ...(svcIds.length > 0 ? { servicios_ids: svcIds } : {}),
                         ...(totalMinutes > 0 ? { duracion_total_minutos: totalMinutes } : {}),
+                        ...(!requested && allSlots.length ? {
+                            respuesta_sugerida: formatPeriodSummary(allSlots, lang, periodChoice(rawUserText))
+                        } : {}),
                         ...(requested ? { hora_solicitada: requested, hora_disponible: allSlots.includes(requested) } : {}),
                         slots
                     };

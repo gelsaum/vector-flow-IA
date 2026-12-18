@@ -3095,8 +3095,9 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
             api: { getAvailableSlots: async () => manySlots }
         });
         assert.match(reply, /\*Sobrancelhas\*/);
-        assert.match(reply, /\*Manhã:\* 07:00 às 10:00/);
-        assert.match(reply, /\*Tarde:\* 13:15 às 16:15/);
+        assert.match(reply, /prefere de \*manhã\* ou à \*tarde\*/);
+        assert.match(reply, /Manhã às \*07:00\*/);
+        assert.match(reply, /Tarde às \*13:15\*/);
         assert.doesNotMatch(reply, /• 08:30/);
 
         const promptPt = aiService._buildSystemPrompt({
@@ -3113,6 +3114,28 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.match(promptPt, /\[id=3\] Sobrancelhas/);
         assert.match(promptPt, /ORDEM OBRIGATÓRIA ANTES DE PASSAR HORÁRIOS/);
         assert.match(promptPt, /LISTA ENXUTA DE HORÁRIOS/);
+    });
+
+    it('separa blocos de início ao escolher manhã, preservando a ocupação das 07:30 às 08:00', async () => {
+        const phone = '595981000175';
+        const slots = ['07:00','07:01','07:02','07:03','07:04','07:05','08:00','08:01','08:02','13:15'];
+        const deps = {
+            whatsapp: { sendText: async () => true },
+            apiService: {
+                listarServicios: async () => [{ id: 1, nombre: 'Corte de Pelo', duracion: 25 }],
+                listarProfissionaisDisponiveis: async () => [{ id: 7, name: 'Vitor' }],
+                getAvailableSlots: async () => slots
+            }
+        };
+        await sessionService.upsertCustomer(phone, { preferred_lang: 'pt', full_name: 'Cliente Teste' });
+        const receive = (body) => flowController.handleMessage({ from: phone + '@s.whatsapp.net', body }, deps);
+        const first = await receive('Quais horários 2099-12-18 para corte de cabelo com Vitor?');
+        assert.match(first.reply, /07:00[\s\S]*13:15/);
+        const morning = await receive('Pela manhã');
+        assert.match(morning.reply, /07:00 às 07:05\n• 08:00 às 08:02/);
+        assert.doesNotMatch(morning.reply, /13:15/);
+        assert.match((await receive('8:00')).reply, /confirma.*08:00/i);
+        assert.match(directReplyService.formatPeriodSummary(['13:15'], 'es', 'morning'), /No hay turnos por la mañana.*13:15/);
     });
 
     it('records structured error logs with secret redaction, attaches traceId to Telegram alerts, and exposes protected GET /admin/logs', async () => {
