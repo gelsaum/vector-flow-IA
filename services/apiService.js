@@ -7,6 +7,7 @@ const mutationStore = require('./erpMutationStore');
 const sessionService = require('./sessionService');
 const errorLogService = require('./errorLogService');
 const { canonicalServiceKey } = require('./serviceLocalization');
+const { PREFIX, groupPrefix, groupAppointments } = require('./appointmentGroup');
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MUTATION_REVIEW = { success: false, reason: 'needs_review' };
@@ -26,6 +27,7 @@ class ApiService {
         this._configCache = { data: null, expiresAt: 0 };
         this._employeesCache = { data: null, expiresAt: 0 };
         this._bookingHistoryCache = new Map();
+        this._bookingQueues = new Map();
     }
 
     _getBaseUrl() {
@@ -240,36 +242,23 @@ class ApiService {
         return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
     }
 
-    async _resolveRequestedServicesDuration(primaryServiceId, servicioIds = null) {
-        const rawList = Array.isArray(servicioIds) ? servicioIds : [];
-        const uniqueIds = [];
-        for (const id of [...rawList, primaryServiceId]) {
-            const parsed = this._parsePositiveInt(id);
-            if (parsed && !uniqueIds.includes(parsed)) uniqueIds.push(parsed);
-        }
+    _serviceIds(primary, others) {
+        if (others != null && !Array.isArray(others)) return null;
+        const ids = [primary, ...(others || [])].map((id) => this._parsePositiveInt(id));
+        return ids.includes(null) ? null : [...new Set(ids)];
+    }
 
-        const fallbackPrimary = this._parsePositiveInt(primaryServiceId) || uniqueIds[0] || null;
-        const services = await this.listarServicios().catch(() => []);
-        let totalDuration = 0;
-        let longestServiceId = fallbackPrimary;
-        let longestDuration = -1;
-
-        for (const id of uniqueIds) {
-            const svc = Array.isArray(services) ? services.find((s) => Number(s.id) === id) : null;
-            const dur = Number(svc?.duracion);
-            if (Number.isFinite(dur) && dur > 0) {
-                totalDuration += dur;
-                if (dur > longestDuration) {
-                    longestDuration = dur;
-                    longestServiceId = id;
-                }
-            }
-        }
-
+    _servicePlan(ids, catalog) {
+        if (!ids?.length) throw new Error('Serviços inválidos');
+        const parts = ids.map((id) => {
+            const duration = this._parsePositiveInt(catalog.find((s) => Number(s.id) === id)?.duracion);
+            if (!duration) throw new Error(`Duração desconhecida para o serviço ${id}`);
+            return { id, duration };
+        });
         return {
-            ids: uniqueIds,
-            primaryServiceId: longestServiceId || fallbackPrimary,
-            totalDurationMinutes: totalDuration > 0 ? Math.ceil(totalDuration) : 40
+            parts,
+            primaryServiceId: parts.reduce((a, b) => a.duration >= b.duration ? a : b).id,
+            totalDurationMinutes: parts.reduce((sum, part) => sum + part.duration, 0)
         };
     }
 
@@ -344,10 +333,11 @@ class ApiService {
 
         const { apiDate } = normalized;
         const asuncionNow = getAsuncionDateTimeParts();
-        const { primaryServiceId, totalDurationMinutes } =
-            await this._resolveRequestedServicesDuration(resolvedServiceId, servicioIds);
-
+        if (apiDate < asuncionNow.dateStr) return [];
         try {
+            const catalog = await this.listarServicios();
+            const { primaryServiceId, totalDurationMinutes } =
+                this._servicePlan(this._serviceIds(resolvedServiceId, servicioIds), catalog);
             const params = new URLSearchParams({
                 profesional_id: String(safeEmpId),
                 servicio_id: String(primaryServiceId),
@@ -360,13 +350,13 @@ class ApiService {
             );
 
             const days = jsonData?.data?.disponibilidad;
-            const requestedDay = requireVerified && Array.isArray(days) && days.find((day) => day?.fecha === apiDate);
+            const requestedDay = Array.isArray(days) && days.find((day) => day?.fecha === apiDate);
             if (requireVerified && (!jsonData?.success || !Array.isArray(days)
                 || (days.length > 0 && !Array.isArray(requestedDay?.slots)))) {
                 throw new Error('Resposta de disponibilidade inconclusiva');
             }
             if (jsonData.success && days?.length > 0) {
-                const daySlots = (requireVerified ? requestedDay : days[0]).slots || [];
+                const daySlots = requestedDay?.slots || [];
                 if (!daySlots.some((slot) => slot?.disponible || slot?.motivo_no_disponible === BOOKED_SLOT_REASON)) return [];
                 const report = await this.getReporteDiario(apiDate, {
                     professionalId: safeEmpId,
@@ -382,7 +372,11 @@ class ApiService {
                     if (start === null || end === null || end <= start) {
                         throw new Error('Horário de atendimento inconclusivo no relatório diário');
                     }
-                    occupiedIntervals.push([start, end]);
+                    // Reservas antigas gravavam apenas o primeiro serviço no ERP.
+                    const id = this._parsePositiveInt(cita.servicio?.id);
+                    const ids = id && this._historicalServiceIds(id, cita.observaciones, catalog);
+                    const legacyEnd = ids?.length > 1 ? start + this._servicePlan(ids, catalog).totalDurationMinutes : end;
+                    occupiedIntervals.push([start, Math.max(end, legacyEnd)]);
                 }
                 const isToday = apiDate === asuncionNow.dateStr;
                 const currentAsuncionMinutes = (asuncionNow.hour * 60) + asuncionNow.minute;
@@ -414,8 +408,8 @@ class ApiService {
         return operationId ? mutationStore.fingerprint([...this._mutationScope(), kind, String(operationId)]) : null;
     }
 
-    _bookingMutationKey({ phone, apiDate, horaInicio, employeeId, serviceId }) {
-        return mutationStore.fingerprint([...this._mutationScope(), 'create', phone, apiDate, horaInicio.slice(0, 5), employeeId, serviceId]);
+    _bookingMutationKey({ phone, apiDate, horaInicio, employeeId, serviceIds }) {
+        return mutationStore.fingerprint([...this._mutationScope(), 'create', phone, apiDate, horaInicio.slice(0, 5), employeeId, ...serviceIds]);
     }
 
     _cancellationMutationKey(phone, citaId) {
@@ -476,10 +470,11 @@ class ApiService {
         const normalized = this._normalizeDateToApi(appointmentData.Data);
         const employeeId = this._parsePositiveInt(appointmentData.EmployeeId);
         const serviceId = this._parsePositiveInt(appointmentData.ServicioId || process.env.DEFAULT_SERVICIO_ID || 1);
+        const serviceIds = this._serviceIds(serviceId, appointmentData.ServicioIds);
         const rawTime = String(appointmentData.Horario || '').trim();
         const phone = formatUrutauPhone(appointmentData.Cliente_Telefone || '');
         if (!normalized) return { success: false, reason: 'invalid_date', message: 'Data inválida' };
-        if (!employeeId || !serviceId || !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(rawTime) || !phone) {
+        if (!employeeId || !serviceIds || !/^(?:[01]\d|2[0-3]):[0-5]\d(?::00)?$/.test(rawTime) || !phone) {
             return { success: false, reason: 'invalid_params', message: 'Parâmetros de agendamento inválidos' };
         }
         return {
@@ -487,6 +482,7 @@ class ApiService {
             apiDate: normalized.apiDate,
             horaInicio: rawTime.length === 5 ? `${rawTime}:00` : rawTime,
             employeeId,
+            serviceIds,
             serviceId
         };
     }
@@ -497,23 +493,49 @@ class ApiService {
         return !details.reason && Boolean(await mutationStore.find(this._bookingMutationKey(details)));
     }
 
-    async _reconcileBooking({ phone, apiDate, horaInicio, employeeId, serviceId }) {
+    async _reconcileBooking({ phone, apiDate, horaInicio, employeeId, serviceId, serviceIds }) {
         const appointments = await this.listarMinhasCitas(phone, { strict: true });
         const matching = appointments.filter((cita) =>
             cita.data === apiDate && cita.horario === horaInicio.slice(0, 5)
             && Number(cita.profesional_id) === employeeId && Number(cita.servicio_id) === serviceId
+            && !cita.incomplete && JSON.stringify(cita.servicios_ids || [serviceId]) === JSON.stringify(serviceIds)
             && this._parsePositiveInt(cita.id_agendamento)
         );
         if (matching.length !== 1) return null;
-        return { success: true, id_agendamento: matching[0].id_agendamento, numero_cita: matching[0].numero_cita };
+        const cita = matching[0];
+        if (serviceIds.length > 1) {
+            if (!cita.cita_ids) return null;
+            const plan = this._servicePlan(serviceIds, await this.listarServicios());
+            if (this._parseTimeToMinutes(cita.hora_fin) !== this._parseTimeToMinutes(horaInicio) + plan.totalDurationMinutes) {
+                return null;
+            }
+        }
+        return {
+            success: true, id_agendamento: cita.id_agendamento, numero_cita: cita.numero_cita, hora_fin: cita.hora_fin,
+            ...(cita.cita_ids ? { cita_ids: cita.cita_ids } : {})
+        };
     }
 
-    async addAppointment(appointmentData, { operationId, allowRebook = true } = {}) {
+    async addAppointment(appointmentData, options = {}) {
         if (!this.branchId) await this.init();
         if (!this.branchId) return { success: false, reason: 'unconfigured' };
 
         const details = this._normalizeBookingMutation(appointmentData);
         if (details.reason) return details;
+        // Duas conversas podem confirmar o mesmo profissional durante a gravação de um combo.
+        const queueKey = JSON.stringify([...this._mutationScope(), details.apiDate, details.employeeId]);
+        const previous = this._bookingQueues.get(queueKey);
+        const pending = Promise.resolve(previous).then(() =>
+            this._addAppointment(appointmentData, details, options, Boolean(previous)));
+        this._bookingQueues.set(queueKey, pending);
+        try {
+            return await pending;
+        } finally {
+            if (this._bookingQueues.get(queueKey) === pending) this._bookingQueues.delete(queueKey);
+        }
+    }
+
+    async _addAppointment(appointmentData, details, { operationId, allowRebook = true }, waited) {
         const key = this._bookingMutationKey(details);
         try {
             const scopedOperation = this._scopedOperation('create', operationId);
@@ -526,10 +548,9 @@ class ApiService {
                     return { ...prior.result, replayed: true };
                 }
                 if (!allowRebook || activeBooking) return MUTATION_REVIEW;
-                const cancelled = await this._isAppointmentCancelled(
-                    details.phone, prior.result.id_agendamento, details.apiDate
-                );
-                if (!cancelled) return MUTATION_REVIEW;
+                for (const id of prior.result.cita_ids || [prior.result.id_agendamento]) {
+                    if (!await this._isAppointmentCancelled(details.phone, id, details.apiDate)) return MUTATION_REVIEW;
+                }
                 const slots = await this.getAvailableSlots(details.apiDate, details.employeeId, details.serviceId, {
                     requireVerified: true, includeAllStarts: true, servicioIds: appointmentData.ServicioIds
                 });
@@ -541,22 +562,25 @@ class ApiService {
                 kind: 'create',
                 operationId,
                 details: {},
-                send: () => this._createAppointment(appointmentData, details),
+                send: async () => {
+                    if (waited && details.serviceIds.length === 1) {
+                        const slots = await this.getAvailableSlots(details.apiDate, details.employeeId, details.serviceId, {
+                            requireVerified: true, includeAllStarts: true, servicioIds: details.serviceIds
+                        });
+                        if (!slots.includes(details.horaInicio.slice(0, 5))) return { success: false, reason: 'booking_conflict' };
+                    }
+                    return this._createAppointment(appointmentData, details);
+                },
                 reconcile: () => this._reconcileBooking(details)
             });
             const appointmentId = this._parsePositiveInt(result.id_agendamento);
             if (result.success && !result.replayed && appointmentId) {
-                const serviceIds = new Set([details.serviceId]);
-                for (const value of Array.isArray(appointmentData.ServicioIds) ? appointmentData.ServicioIds : []) {
-                    const id = this._parsePositiveInt(value);
-                    if (id) serviceIds.add(id);
-                }
                 await sessionService.recordBookingChoice({
                     scope: this.getBookingHistoryScope(),
                     appointmentId,
                     phone: details.phone,
                     professionalId: details.employeeId,
-                    serviceIds: [...serviceIds].sort((a, b) => a - b),
+                    serviceIds: [...details.serviceIds].sort((a, b) => a - b),
                     appointmentAt: `${details.apiDate}T${details.horaInicio.slice(0, 5)}`
                 });
             }
@@ -567,7 +591,59 @@ class ApiService {
         }
     }
 
-    async _createAppointment(appointmentData, { apiDate, phone, horaInicio, employeeId, serviceId }) {
+    async _createAppointment(appointmentData, details) {
+        const { apiDate, employeeId, serviceId, serviceIds, horaInicio } = details;
+        if (serviceIds.length === 1) return this._postAppointment(appointmentData, details);
+
+        // A API v1 calcula o fim por servicio_id. Reserve uma parte por serviço,
+        // sem arredondar o início da próxima para a grade de sugestões.
+        let plan;
+        try {
+            plan = this._servicePlan(serviceIds, await this.listarServicios(1, true));
+            const slots = await this.getAvailableSlots(apiDate, employeeId, serviceId, {
+                requireVerified: true, includeAllStarts: true, servicioIds: serviceIds
+            });
+            if (!slots.includes(horaInicio.slice(0, 5))) return { success: false, reason: 'booking_conflict' };
+        } catch {
+            return { success: false, reason: 'error', message: 'Não foi possível verificar a duração e a agenda.' };
+        }
+        const prefix = groupPrefix(plan.parts.length);
+        let start = this._parseTimeToMinutes(horaInicio);
+        const created = [];
+        for (const [index, part] of plan.parts.entries()) {
+            const end = start + part.duration;
+            const result = await this._postAppointment(appointmentData, {
+                ...details, serviceId: part.id, horaInicio: `${this._formatMinutesToHHMM(start)}:00`
+            }, prefix(index));
+            // Se a resposta se perdeu, a próxima tentativa só pode reconciliar o grupo completo.
+            if (result.reason === 'needs_review') return result;
+            const data = result.data;
+            if (result.success && (created.some((saved) => Number(saved.id_agendamento) === Number(result.id_agendamento))
+                || (data.fecha && data.fecha !== apiDate)
+                || (data.profesional?.id && Number(data.profesional.id) !== employeeId)
+                || (data.servicio?.id && Number(data.servicio.id) !== part.id))) return MUTATION_REVIEW;
+            if (result.success) created.push(result);
+            if (!result.success || this._parseTimeToMinutes(data.hora_inicio) !== start
+                || this._parseTimeToMinutes(data.hora_fin) !== end) {
+                // Compensar apenas IDs confirmados pelos POSTs desta tentativa.
+                for (const saved of created.reverse()) {
+                    const rollback = await this._cancelAppointment(Number(saved.id_agendamento), 'Reserva de serviços incompleta');
+                    if (!rollback.success) return MUTATION_REVIEW;
+                }
+                return result.success ? { success: false, reason: 'booking_conflict' } : result;
+            }
+            start = end;
+        }
+        return {
+            success: true,
+            id_agendamento: created[0].id_agendamento,
+            numero_cita: created[0].numero_cita,
+            cita_ids: created.map((part) => part.id_agendamento),
+            hora_fin: created.at(-1).data.hora_fin
+        };
+    }
+
+    async _postAppointment(appointmentData, { apiDate, phone, horaInicio, employeeId, serviceId }, prefix = PREFIX) {
         const startedAt = Date.now();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
@@ -592,7 +668,7 @@ class ApiService {
                 servicio_id: serviceId,
                 fecha: apiDate,
                 hora_inicio: horaInicio,
-                observaciones: `Agendado via Bot IA WhatsApp | Tel: ${phone} | Em: ${nowStr}${obsExtra}`
+                observaciones: `${prefix} | Tel: ${phone} | Em: ${nowStr}${obsExtra}`
             };
 
             const response = await fetch(`${this._getBaseUrl()}/agenda/reserva`, {
@@ -655,6 +731,7 @@ class ApiService {
                     success: true,
                     id_agendamento: jsonData.data?.cita_id || jsonData.data?.numero_cita,
                     numero_cita: jsonData.data?.numero_cita,
+                    hora_fin: jsonData.data.hora_fin,
                     data: jsonData.data
                 };
             }
@@ -688,15 +765,28 @@ class ApiService {
 
             if (jsonData.success === true && Array.isArray(jsonData.data?.citas)) {
                 const allAppointments = [];
-                for (const cita of jsonData.data.citas) {
-                    if (cita.estado === 'cancelada') continue;
+                const active = jsonData.data.citas.filter((cita) => cita.estado !== 'cancelada');
+                let catalog;
+                for (const cita of groupAppointments(active)) {
+                    let legacy;
+                    if (!cita.cita_ids && cita.observaciones?.startsWith(`${PREFIX} | Tel: `) && cita.observaciones.includes(' + ')) {
+                        catalog ??= await this.listarServicios();
+                        const ids = this._historicalServiceIds(Number(cita.servicio?.id), cita.observaciones, catalog);
+                        if (ids.length > 1) legacy = ids;
+                    }
                     allAppointments.push({
                         data: cita.fecha,
                         horario: cita.hora_inicio.substring(0, 5),
+                        hora_fin: cita.hora_fin,
+                        ...(cita.cita_ids ? {
+                            cita_ids: cita.cita_ids, servicios_ids: cita.servicios_ids, incomplete: cita.incomplete
+                        } : {}),
+                        ...(legacy ? { servicios_ids: legacy } : {}),
                         cliente_nome: `${jsonData.data.cliente?.nombres || ''} ${jsonData.data.cliente?.apellidos || ''}`.trim(),
                         funcionario_nome: formatProfessionalName(cita.profesional) || 'N/A',
                         profesional_id: cita.profesional?.id || null,
-                        servicio_nome: cita.servicio?.nombre || null,
+                        servicio_nome: legacy ? legacy.map((id) => catalog.find((s) => Number(s.id) === id).nombre).join(' + ')
+                            : cita.servicio?.nombre || null,
                         servicio_id: cita.servicio?.id || null,
                         status: cita.estado,
                         id_agendamento: cita.cita_id,
@@ -752,7 +842,8 @@ class ApiService {
 
         const knownServiceIds = new Set(services.map((service) => Number(service.id)));
         const bookings = [];
-        for (const appointment of response.data.citas) {
+        for (const appointment of groupAppointments(response.data.citas)) {
+            if (appointment.incomplete) continue;
             const { fecha, hora_inicio, estado, observaciones } = appointment;
             if (!['realizada', 'confirmada', 'pendiente'].includes(estado) || fecha < fecha_desde || fecha > fecha_hasta) continue;
             const date = this._normalizeDateToApi(fecha);
@@ -766,7 +857,8 @@ class ApiService {
             const appointmentAt = `${date.apiDate}T${time}`;
             bookings.push({
                 scope, phone, appointmentId, professionalId, appointmentAt,
-                serviceIds: this._historicalServiceIds(primaryServiceId, observaciones, services),
+                serviceIds: appointment.servicios_ids?.slice().sort((a, b) => a - b)
+                    || this._historicalServiceIds(primaryServiceId, observaciones, services),
                 bookedAt: Date.parse(`${appointmentAt}:00Z`)
             });
         }
@@ -908,8 +1000,10 @@ class ApiService {
         const key = this._cancellationMutationKey(normalizedPhone, safeId);
         const existingKey = await mutationStore.getOperationKey('cancel', this._scopedOperation('cancel', operationId));
         if (existingKey && existingKey !== key) return MUTATION_REVIEW;
-        const reconcile = async ({ fecha }) => {
-            if (!await this._isAppointmentCancelled(normalizedPhone, safeId, fecha)) return null;
+        const reconcile = async ({ fecha, ids = [safeId] }) => {
+            for (const id of ids) {
+                if (!await this._isAppointmentCancelled(normalizedPhone, id, fecha)) return null;
+            }
             return { success: true, fecha, cita_id: safeId };
         };
         const prior = await mutationStore.find(key);
@@ -924,14 +1018,19 @@ class ApiService {
             return { success: false, reason: 'not_cancelable' };
         }
 
+        const ids = owned.cita_ids || [safeId];
         return this._executeMutation({
             key,
             kind: 'cancel',
             operationId,
-            details: { fecha: owned.data },
+            details: { fecha: owned.data, ids },
             send: async () => {
-                const result = await this._cancelAppointment(safeId, motivo);
-                return { ...result, fecha: owned.data, cita_id: safeId };
+                // O ID principal só é liberado depois de todas as demais partes.
+                for (const id of [...ids].reverse()) {
+                    const result = await this._cancelAppointment(id, motivo);
+                    if (!result.success) return id === ids.at(-1) ? result : MUTATION_REVIEW;
+                }
+                return { success: true, fecha: owned.data, cita_id: safeId };
             },
             reconcile
         });
@@ -973,6 +1072,7 @@ class ApiService {
         nuevoHorario,
         employeeId,
         servicioId,
+        servicioIds,
         clienteNome,
         observaciones
     }, { operationId } = {}) {
@@ -993,11 +1093,11 @@ class ApiService {
             Cliente_Nome: clienteNome || 'Cliente',
             EmployeeId: employeeId,
             ServicioId: servicioId,
+            ServicioIds: servicioIds,
             Observaciones: observaciones || `Reagendamento da cita #${safeOldId}`
         };
         const bookingDetails = this._normalizeBookingMutation(newAppointment);
         if (bookingDetails.reason) return bookingDetails;
-        const destination = this._bookingMutationKey(bookingDetails);
         const key = mutationStore.fingerprint([...this._mutationScope(), 'reschedule', normalizedPhone, safeOldId]);
         const scopedOperation = this._scopedOperation('reschedule', operationId);
         let token;
@@ -1007,7 +1107,11 @@ class ApiService {
             if (existingKey && existingKey !== key) return MUTATION_REVIEW;
             const prior = await mutationStore.find(key);
             if (prior) {
-                if (prior.details.destination !== destination) return MUTATION_REVIEW;
+                if (!servicioIds && prior.details.serviceIds) {
+                    newAppointment.ServicioIds = prior.details.serviceIds;
+                    bookingDetails.serviceIds = this._serviceIds(bookingDetails.serviceId, newAppointment.ServicioIds);
+                }
+                if (prior.details.destination !== this._bookingMutationKey(bookingDetails)) return MUTATION_REVIEW;
                 if (prior.status === 'done') {
                     if (scopedOperation && prior.operation_id === scopedOperation) {
                         return { ...prior.result, replayed: true };
@@ -1048,12 +1152,20 @@ class ApiService {
                 return { success: false, stage: 'ownership', reason: 'same_appointment' };
             }
             newAppointment.Cliente_Nome = clienteNome || ownedOld.cliente_nome || 'Cliente';
+            if (!servicioIds && ownedOld.servicios_ids?.length > 1) {
+                newAppointment.ServicioIds = ownedOld.servicios_ids;
+                bookingDetails.serviceIds = this._serviceIds(bookingDetails.serviceId, newAppointment.ServicioIds);
+                if (!bookingDetails.serviceIds) return MUTATION_REVIEW;
+            }
 
             token = await mutationStore.claim({
                 key,
                 kind: 'reschedule',
                 operationId: scopedOperation,
-                details: { destination, oldDate: ownedOld.data }
+                details: {
+                    destination: this._bookingMutationKey(bookingDetails),
+                    serviceIds: bookingDetails.serviceIds, oldDate: ownedOld.data
+                }
             });
             if (!token) return MUTATION_REVIEW;
             return await this._completeReschedule({

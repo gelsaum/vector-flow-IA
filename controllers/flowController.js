@@ -35,16 +35,20 @@ function isExplicitBookingConfirmation(text) {
 
 function formatBookingConfirmedReply(lang, booking, res) {
     const svcDisplay = localizeServiceName(booking.servicio_nome, lang);
+    const range = res.hora_fin ? `${booking.hora_inicio} – ${res.hora_fin.slice(0, 5)}` : booking.hora_inicio;
     const codeLine = res?.numero_cita
         ? (lang === 'pt' ? `\n• *Código:* ${res.numero_cita}` : `\n• *Código:* ${res.numero_cita}`)
         : '';
     if (lang === 'pt') {
-        return `✅ *Agendamento confirmado!*\n\n• *Nome:* ${booking.cliente_nome}\n• *Serviço:* ${svcDisplay}\n• *Profissional:* ${booking.profesional_nome}\n• *Data:* ${booking.fecha}\n• *Horário:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos um lembrete 20 minutos antes. Até lá!`;
+        return `✅ *Agendamento confirmado!*\n\n• *Nome:* ${booking.cliente_nome}\n• *Serviço:* ${svcDisplay}\n• *Profissional:* ${booking.profesional_nome}\n• *Data:* ${booking.fecha}\n• *Horário:* ${range}${codeLine}\n\nTe enviaremos um lembrete 20 minutos antes. Até lá!`;
     }
-    return `✅ *¡Cita confirmada!*\n\n• *Nombre:* ${booking.cliente_nome}\n• *Servicio:* ${svcDisplay}\n• *Profesional:* ${booking.profesional_nome}\n• *Fecha:* ${booking.fecha}\n• *Horario:* ${booking.hora_inicio}${codeLine}\n\nTe enviaremos un recordatorio 20 minutos antes. ¡Te esperamos!`;
+    return `✅ *¡Cita confirmada!*\n\n• *Nombre:* ${booking.cliente_nome}\n• *Servicio:* ${svcDisplay}\n• *Profesional:* ${booking.profesional_nome}\n• *Fecha:* ${booking.fecha}\n• *Horario:* ${range}${codeLine}\n\nTe enviaremos un recordatorio 20 minutos antes. ¡Te esperamos!`;
 }
 
 function formatBookingUnavailableReply(lang, booking, res) {
+    if (res?.alternatives) {
+        return directReplyService.unavailableTime(lang, booking.fecha, booking.hora_inicio, res.alternatives);
+    }
     if (res?.reason === 'taken') {
         return lang === 'pt'
             ? `⚠️ O horário *${booking.hora_inicio}* em *${booking.fecha}* já está reservado. Qual outro horário você prefere?`
@@ -359,6 +363,7 @@ class FlowController {
                         if (!reliableDelivery) await recordUserHistory();
 
                         const currentSession = await sess.getSession(phone, sessionOptions);
+                        const time = !batch.hasAudio && !batch.images?.length && directReplyService.exactTime(userTurnText);
                         const classifyConfirmation = async (action) => {
                             if (isExplicitBookingConfirmation(combined)) return 'approve';
                             return ai.classifyConfirmationIntent?.(combined, action, finalLang, { reportUnavailable: reliableDelivery });
@@ -372,7 +377,7 @@ class FlowController {
                         };
                         if (currentSession.step === 'AWAITING_BOOKING_CONFIRMATION' && currentSession.data?.pendingBooking) {
                             const pending = currentSession.data.pendingBooking;
-                            const decision = await classifyConfirmation('booking');
+                            const decision = time ? 'change' : await classifyConfirmation('booking');
                             if (decision === 'unavailable') return await confirmationUnavailable();
                             if (decision === 'approve') {
                                 if (reliableDelivery) await recordUserHistory();
@@ -387,7 +392,12 @@ class FlowController {
                                     telegramAlert: tg,
                                     requireBookingConfirmation: false
                                 });
-                                await sess.resetSession(phone, sessionOptions);
+                                if (saveRes?.alternatives?.length || ['taken', 'booking_conflict'].includes(saveRes?.reason)) {
+                                    const { hora_inicio, ...availability } = pending;
+                                    await sess.saveSession(phone, { step: 'START', data: { availability } }, sessionOptions);
+                                } else {
+                                    await sess.resetSession(phone, sessionOptions);
+                                }
 
                                 const replyText = saveRes?.success
                                     ? formatBookingConfirmedReply(finalLang, pending, saveRes)
@@ -450,9 +460,17 @@ class FlowController {
                         const loadProfessionals = () => professionals ??= api.listarProfissionaisDisponiveis?.().catch(() => []) || [];
                         const directRequest = currentSession.step === 'START' && !batch.hasAudio && !batch.images?.length
                             ? directReplyService.parseRequest(userTurnText) : null;
-                        const directReply = directRequest && await directReplyService.reply(directRequest, {
-                            api, lang: finalLang, loadServices, loadProfessionals
-                        });
+                        const queries = new Map();
+                        const onAvailability = (query) => queries.set(JSON.stringify(query), query);
+                        const lastQuery = currentSession.step === 'START' ? currentSession.data?.availability
+                            : currentSession.step === 'AWAITING_BOOKING_CONFIRMATION' ? currentSession.data?.pendingBooking : null;
+                        const directReply = time && lastQuery
+                            ? await directReplyService.replyForTime(lastQuery, time, lastQuery.cliente_nome || customer?.full_name, {
+                                api, ai, lang: finalLang, phone, sessionService: sess, onAvailability
+                            })
+                            : directRequest && await directReplyService.reply(directRequest, {
+                                api, lang: finalLang, loadServices, loadProfessionals, onAvailability
+                            });
                         const [catalogServices, catalogProfessionals] = directReply
                             ? [] : await Promise.all([loadServices(), loadProfessionals()]);
 
@@ -470,6 +488,8 @@ class FlowController {
                             context: {
                                 operationId: batch.meta.operationId,
                                 deferTransientFallback: reliableDelivery,
+                                onAvailability,
+                                previousAvailability: lastQuery,
                                 apiService: api,
                                 sessionService: sess,
                                 guardrailService: guard,
@@ -499,6 +519,15 @@ class FlowController {
                         }
 
                         const replyText = aiResult?.reply || msgs.getLocalized(finalLang, 'FATAL_ERROR');
+                        // Uma resposta só com a hora deve se referir a uma única consulta recente.
+                        if (!aiResult?.isTransientError && (queries.size || currentSession.data?.availability)) {
+                            const latest = await sess.getSession(phone, sessionOptions);
+                            if (latest.step === 'START') {
+                                if (queries.size === 1) latest.data.availability = queries.values().next().value;
+                                else delete latest.data.availability;
+                                await sess.saveSession(phone, latest, sessionOptions);
+                            }
+                        }
                         if (reliableDelivery) await recordUserHistory();
                         if (!aiResult?.isTransientError) {
                             await sess.addHistory(phone, 'assistant', replyText, 'text');

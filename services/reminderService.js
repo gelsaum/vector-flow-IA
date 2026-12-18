@@ -5,6 +5,12 @@ const msgs = require('../constants/messages');
 const { format, parse, isValid } = require('date-fns');
 const { getAsuncionDateTimeParts, normalizePhoneString } = require('./phoneUtils');
 const { formatProfessionalName } = require('./professionalName');
+const { groupAppointments } = require('./appointmentGroup');
+
+function reminderAppointments(citas) {
+    return groupAppointments(citas.filter((cita) => cita.estado !== 'cancelada'))
+        .filter((cita) => !cita.incomplete);
+}
 
 class ReminderService {
     constructor() {
@@ -111,7 +117,7 @@ class ReminderService {
             const { dateStr: todayStr } = getAsuncionDateTimeParts();
             const citasHoje = await apiService.getReporteDiario(todayStr);
 
-            const citaAtiva = citasHoje.find((c) => String(c.cita_id) === key && c.estado !== 'cancelada');
+            const citaAtiva = reminderAppointments(citasHoje).find((c) => String(c.cita_id) === key);
 
             if (citaAtiva) {
                 const session = await sessionService.getSession(canonicalPhone);
@@ -155,8 +161,7 @@ class ReminderService {
             const nowMs = Date.now();
 
             let addedCount = 0;
-            for (const cita of citasHoje) {
-                if (cita.estado === 'cancelada') continue;
+            for (const cita of reminderAppointments(citasHoje)) {
 
                 const citaIdStr = String(cita.cita_id);
                 if (!this.activeTimers.has(citaIdStr)) {

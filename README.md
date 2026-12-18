@@ -45,6 +45,14 @@ As operações de agenda e lembretes usam o fuso `America/Asuncion`. Mantenha as
 4. Se a Evolution rodar em outro ambiente, use uma URL HTTPS alcançável por ela. Para desenvolvimento local, `start-tunnel.bat` abre um túnel ngrok na porta `3007` quando o ngrok está instalado e configurado. Em produção, use um proxy HTTPS reverso.
 5. Envie uma mensagem de teste ao número conectado e confira a resposta no WhatsApp. Você pode pedir horários disponíveis para verificar também a consulta ao ERP.
 
+## Horários e serviços combinados
+
+O bot verifica se todos os minutos do atendimento estão livres para o profissional. A lista de sugestões inclui horários de cinco em cinco minutos e as pontas de cada intervalo livre. Se o cliente digitar um horário como `7:30`, `7h30` ou `07:32`, o bot verifica esse início exato. A reserva passa por nova validação ao confirmar.
+
+Na API v1 do Urutau, cada reserva tem um serviço. Para corte de 25 minutos, barba de 15 e sobrancelhas de 5 às 10h, a agenda deve mostrar três reservas consecutivas, das 10h às 10h25, das 10h25 às 10h40 e das 10h40 às 10h45. O prefixo de grupo nas observações vincula as partes. Preserve esse prefixo se editar a agenda manualmente. O WhatsApp usa o primeiro código e envia um único lembrete. Cancelamentos e reagendamentos pelo bot abrangem o grupo.
+
+Como as gravações são separadas, uma falha de rede pode deixar um grupo incompleto. Se houver um aviso de revisão, confira todas as partes no Urutau antes de repetir a operação. Em caso de recusa explícita durante a criação, o bot tenta cancelar as partes que acabou de gravar. Nas reservas antigas, o bot protege o tempo adicional quando reconhece a lista de serviços nas observações. Essa proteção vale para o bot e não altera a agenda já gravada no ERP.
+
 ## Verificação e diagnóstico
 
 ```sh

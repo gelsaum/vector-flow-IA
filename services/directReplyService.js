@@ -56,7 +56,63 @@ function matchingDate(day) {
     return Number.isFinite(explicit.getTime()) && explicit.toISOString().slice(0, 10) === day ? day : null;
 }
 
-async function reply(request, { api, lang, loadServices, loadProfessionals }) {
+function exactTime(text) {
+    const match = normalize(text).match(/^(?:(?:as|a las) )?([01]?\d|2[0-3])[:h.]([0-5]\d)[.!?]?$/);
+    return match ? `${match[1].padStart(2, '0')}:${match[2]}` : null;
+}
+
+// Manter os extremos de cada janela livre, mesmo quando caem fora dos múltiplos de 5.
+function suggestions(slots, requested) {
+    const minutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+    const choices = slots.filter((time, i) => time === requested || minutes(time) % 5 === 0
+        || !i || i === slots.length - 1 || minutes(time) - minutes(slots[i - 1]) > 1
+        || minutes(slots[i + 1]) - minutes(time) > 1);
+    if (!requested) return choices;
+    const distance = (time) => Math.abs(minutes(time) - minutes(requested));
+    return choices.sort((a, b) => distance(a) - distance(b)).slice(0, 6).sort();
+}
+
+function unavailableTime(lang, fecha, time, slots) {
+    const alternatives = slots.map((slot) => `• ${slot}`).join('\n');
+    return lang === 'pt'
+        ? `O horário das ${time} está indisponível para ${fecha}. ${alternatives ? 'Pode ser um destes horários?\n' + alternatives : 'Quer consultar outro dia?'}`
+        : `El horario de las ${time} no está disponible para el ${fecha}. ${alternatives ? '¿Te sirve alguno de estos horarios?\n' + alternatives : '¿Consultamos otro día?'}`;
+}
+
+async function replyForTime(query, time, name, { api, ai, lang, phone, sessionService, onAvailability }) {
+    const isPt = lang === 'pt';
+    try {
+        const { fecha, profesional_id, servicio_id, servicios_ids } = query;
+        if (!name || name.trim().length < 2) {
+            const slots = await api.getAvailableSlots(fecha, profesional_id, servicio_id, {
+                requireVerified: true, includeAllStarts: true, servicioIds: servicios_ids
+            });
+            if (!slots.includes(time)) {
+                onAvailability(query);
+                return unavailableTime(lang, fecha, time, suggestions(slots, time));
+            }
+            onAvailability({ ...query, hora_inicio: time });
+            return isPt ? `${time} está disponível em ${fecha}. Qual é seu nome completo?`
+                : `Las ${time} están disponibles el ${fecha}. ¿Cuál es tu nombre completo?`;
+        }
+        const result = await ai.executeTool('crear_reserva', { ...query, hora_inicio: time, cliente_nome: name }, {
+            phone, lang, apiService: api, sessionService, requireBookingConfirmation: true
+        });
+        if (result.alternatives) {
+            onAvailability(query);
+            return unavailableTime(lang, fecha, time, result.alternatives);
+        }
+        if (!result.pending_confirmation) return msgs.getLocalized(lang, 'API_ERROR');
+        const s = result.summary;
+        return isPt
+            ? `Você confirma *${s.servicio_nome}* com *${s.profesional_nome}* em *${fecha} às ${time}*, para *${s.cliente_nome}*?`
+            : `¿Confirmas *${s.servicio_nome}* con *${s.profesional_nome}* el *${fecha} a las ${time}*, para *${s.cliente_nome}*?`;
+    } catch {
+        return msgs.getLocalized(lang, 'API_ERROR');
+    }
+}
+
+async function reply(request, { api, lang, loadServices, loadProfessionals, onAvailability }) {
     const isPt = lang === 'pt';
     if (request.kind === 'address') {
         const address = await api.getBranchAddress?.();
@@ -91,7 +147,10 @@ async function reply(request, { api, lang, loadServices, loadProfessionals }) {
     const [service] = matchingServices;
     const [professional] = matchingProfessionals;
     try {
-        const slots = await api.getAvailableSlots(date, professional.id, service.id, { requireVerified: true });
+        const slots = suggestions(await api.getAvailableSlots(date, professional.id, service.id, {
+            requireVerified: true, includeAllStarts: true
+        }));
+        onAvailability?.({ fecha: date, profesional_id: professional.id, servicio_id: service.id, servicios_ids: [service.id] });
         const displayService = localizeServiceName(service.nombre, lang);
         const label = `*${displayService}* ${isPt ? 'com' : 'con'} *${professional.name}* ${isPt ? 'em' : 'el'} *${date}*`;
         if (!slots.length) {
@@ -112,4 +171,4 @@ async function reply(request, { api, lang, loadServices, loadProfessionals }) {
     }
 }
 
-module.exports = { parseRequest, reply, matchingDate };
+module.exports = { parseRequest, reply, matchingDate, exactTime, suggestions, replyForTime, unavailableTime };
