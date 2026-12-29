@@ -8,10 +8,12 @@ const aiService = require('../services/aiService');
 const reminderService = require('../services/reminderService');
 const defaultTelegramAlert = require('../services/telegramAlert');
 const errorLogService = require('../services/errorLogService');
+const { reportFailure } = require('../services/operationAlert');
 const msgs = require('../constants/messages');
 const { getCanonicalPhone } = require('../services/phoneUtils');
 const { waitlistService } = require('../services/waitlistService');
 const directReplyService = require('../services/directReplyService');
+const { requestsMove, handleMove } = require('../services/rescheduleFlow');
 const { measureTurn, recordDirectReply } = require('../services/aiMetrics');
 const { localizeServiceName } = require('../services/serviceLocalization');
 
@@ -98,7 +100,12 @@ class FlowController {
         const debounce = overrides.debounceService || debounceService;
         const ai = overrides.aiService || aiService;
         const rem = overrides.reminderService || reminderService;
-        const tg = overrides.telegramAlert || defaultTelegramAlert;
+        const telegram = overrides.telegramAlert || defaultTelegramAlert;
+        let reported = false;
+        const tg = { send: (...args) => {
+            reported = true;
+            return telegram.send(...args);
+        } };
 
         if (!message || message.isGroupMsg || message.from === 'status@broadcast') return null;
 
@@ -119,8 +126,24 @@ class FlowController {
         };
         const sendReply = async (text) => {
             if (!buffered) await awaitPreviousReplies();
+            if (!reported) {
+                const failure = ['API_ERROR', 'CANCEL_ERROR', 'FATAL_ERROR', 'APPOINTMENT_REVIEW',
+                    'AUDIO_TRANSCRIPTION_FAILED', 'IMAGE_FAILED', 'CONFIRMATION_RETRY']
+                    .find((key) => ['pt', 'es'].some((language) => text === msgs.getLocalized(language, key)));
+                if (failure) await reportFailure('ERRO NO ATENDIMENTO', {
+                    phone, action: 'resposta_ao_cliente', reason: failure,
+                    detail: 'O bot preparou uma resposta de erro. Verifique o atendimento.'
+                }, tg);
+            }
             const sent = await this._safeSend(wa, from, text);
-            if (reliableDelivery && !sent) {
+            if (!sent || sent.sent === false || sent.success === false) {
+                if (!reliableDelivery) {
+                    await reportFailure('ERRO DE ENTREGA WHATSAPP', {
+                        phone, action: 'enviar_resposta', reason: 'delivery_uncertain',
+                        detail: 'Entrega sem confirmação. Confira o WhatsApp antes de reenviar.'
+                    }, tg);
+                    return;
+                }
                 const error = new Error('Envio ao WhatsApp sem confirmação');
                 error.code = 'WHATSAPP_DELIVERY_UNCERTAIN';
                 throw error;
@@ -218,7 +241,7 @@ class FlowController {
                                 `Cliente: ${phone}\nAção: cancelar_via_lembrete\nMotivo: ${res.reason || 'cancel_failed'}\nCita ID: ${citaId || 'N/A'}`,
                                 { cooldownKey: `ERRO AO CANCELAR:${phone}:${res.reason || 'reminder'}`, cooldownMs: 30 * 1000, traceId }
                             )
-                        ).catch(() => {});
+                        ).catch(() => { });
                     }
                     session.step = 'START';
                     await sess.saveSession(phone, session, sessionOptions);
@@ -363,6 +386,17 @@ class FlowController {
                         if (!reliableDelivery) await recordUserHistory();
 
                         const currentSession = await sess.getSession(phone, sessionOptions);
+                        if (currentSession.step === 'RESCHEDULE' || requestsMove(userTurnText)) {
+                            const reply = await handleMove(userTurnText, currentSession, {
+                                ai, phone, lang: finalLang, apiService: api, sessionService: sess,
+                                reminderService: rem, telegramAlert: tg, operationId: batch.meta.operationId,
+                                onSlotFreed: (fecha) => this.notifyWaitlistForDate(fecha, { sessionService: sess, whatsapp: wa, apiService: api })
+                            }, isExplicitBookingConfirmation(combined));
+                            if (reliableDelivery) await recordUserHistory();
+                            await sess.addHistory(phone, 'assistant', reply, 'text');
+                            await sendReply(reply);
+                            return { status: 'replied', provider: 'direct', reply };
+                        }
                         const time = !batch.hasAudio && !batch.images?.length && directReplyService.exactTime(userTurnText);
                         const classifyConfirmation = async (action) => {
                             if (isExplicitBookingConfirmation(combined)) return 'approve';
@@ -381,21 +415,37 @@ class FlowController {
                             if (decision === 'unavailable') return await confirmationUnavailable();
                             if (decision === 'approve') {
                                 if (reliableDelivery) await recordUserHistory();
-                                const saveRes = await ai.executeTool('crear_reserva', pending, {
-                                    phone,
-                                    operationId: batch.meta.operationId,
-                                    lang: finalLang,
-                                    apiService: api,
-                                    sessionService: sess,
-                                    guardrailService: guard,
-                                    reminderService: rem,
-                                    telegramAlert: tg,
-                                    requireBookingConfirmation: false
-                                });
+                                let saveRes;
+                                try {
+                                    saveRes = await ai.executeTool('crear_reserva', pending, {
+                                        phone,
+                                        operationId: batch.meta.operationId,
+                                        lang: finalLang,
+                                        apiService: api,
+                                        sessionService: sess,
+                                        guardrailService: guard,
+                                        reminderService: rem,
+                                        telegramAlert: tg,
+                                        requireBookingConfirmation: false
+                                    });
+                                } catch (err) {
+                                    const isTransient = err?.message === 'Agenda indisponível' || err?.message === 'API_ERROR';
+                                    if (!isTransient) throw err;
+                                    if (reliableDelivery && !message.finalAttempt) {
+                                        return { status: 'retryable', error: err.message };
+                                    }
+                                    const retryReply = finalLang === 'pt'
+                                        ? '⚠️ O sistema da agenda sofreu uma instabilidade momentânea. Seus dados continuam salvos — por favor, responda *Sim* novamente em alguns segundos para finalizar.'
+                                        : '⚠️ El sistema de agenda tuvo una inestabilidad momentánea. Tus datos siguen guardados — por favor, responde *Sí* nuevamente en unos segundos para finalizar.';
+                                    await sess.addHistory(phone, 'assistant', retryReply, 'text');
+                                    await sendReply(retryReply);
+                                    return { status: 'booking_confirm_retry_needed', reply: retryReply };
+                                }
+                                const keepPendingForRetry = Boolean(saveRes?.error) || saveRes?.reason === 'unconfigured';
                                 if (saveRes?.alternatives?.length || ['taken', 'booking_conflict'].includes(saveRes?.reason)) {
                                     const { hora_inicio, ...availability } = pending;
                                     await sess.saveSession(phone, { step: 'START', data: { availability } }, sessionOptions);
-                                } else {
+                                } else if (!keepPendingForRetry) {
                                     await sess.resetSession(phone, sessionOptions);
                                 }
 
@@ -470,7 +520,7 @@ class FlowController {
                             ? await directReplyService.replyForPeriod(lastQuery, period, { api, lang: finalLang, onAvailability })
                             : time && lastQuery
                             ? await directReplyService.replyForTime(lastQuery, time, lastQuery.cliente_nome || customer?.full_name, {
-                                api, ai, lang: finalLang, phone, sessionService: sess, onAvailability
+                                api, ai, lang: finalLang, phone, sessionService: sess, onAvailability, telegramAlert: tg
                             })
                             : directRequest && await directReplyService.reply(directRequest, {
                                 api, lang: finalLang, loadServices, loadProfessionals, onAvailability
@@ -519,7 +569,7 @@ class FlowController {
                                     `Cliente: ${phone}\nAção: processTurn\nMotivo: Todos os provedores de IA falharam para a mensagem do cliente.`,
                                     { cooldownKey: `ERRO PROVEDOR IA:${phone}`, cooldownMs: 60 * 1000, traceId }
                                 )
-                            ).catch(() => {});
+                            ).catch(() => { });
                         }
 
                         const replyText = aiResult?.reply || msgs.getLocalized(finalLang, 'FATAL_ERROR');
@@ -557,7 +607,7 @@ class FlowController {
                                 `Cliente: ${phone}\nAção: handleMessage\nErro: ${error?.message || String(error)}`,
                                 { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000, traceId }
                             )
-                        ).catch(() => {});
+                        ).catch(() => { });
                         if (error.code !== 'WHATSAPP_DELIVERY_UNCERTAIN') {
                             await this._safeSend(wa, from, msgs.getLocalized(finalLang, 'FATAL_ERROR'));
                         }
@@ -584,7 +634,7 @@ class FlowController {
                     `Cliente: ${phone}\nAção: handleMessage\nErro: ${outerErr?.message || String(outerErr)}`,
                     { cooldownKey: `ERRO NO ATENDIMENTO:${phone}`, cooldownMs: 30 * 1000, traceId }
                 )
-            ).catch(() => {});
+            ).catch(() => { });
             if (outerErr.code !== 'WHATSAPP_DELIVERY_UNCERTAIN') {
                 await this._safeSend(wa, from, msgs.getLocalized(storedLang, 'FATAL_ERROR'));
             }

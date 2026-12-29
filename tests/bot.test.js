@@ -784,6 +784,7 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         const futureDate = '2099-12-20';
         const originalFetch = global.fetch;
         const capturedBodies = [];
+        let cancelled999 = false;
 
         apiService.tenantId = 'studioferreira';
         apiService.branchId = 1;
@@ -814,6 +815,7 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
                 }), { status: 200 });
             }
             if (url.includes('/agenda/reservas')) {
+                if (cancelled999) return Response.json({ success: true, data: { citas: [] } });
                 return new Response(JSON.stringify({
                     success: true,
                     data: {
@@ -838,6 +840,7 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
                 return new Response(JSON.stringify({ success: true, data: { cita_id: 999, numero_cita: 'CITA-999' } }), { status: 201 });
             }
             if (url.includes('/agenda/reserva/999') && opts.method === 'DELETE') {
+                cancelled999 = true;
                 return new Response(JSON.stringify({ success: true }), { status: 200 });
             }
             if (url.includes('/agenda/reporte-diario')) {
@@ -979,12 +982,14 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.equal(remaining.length, 3);
     });
 
-    it('does not resend a waitlist alert when WhatsApp acceptance is uncertain', async () => {
+    it('does not resend a waitlist alert when WhatsApp acceptance is uncertain', async (t) => {
         const date = '2099-12-27';
         await sessionService.addToWaitlist({ phone: '595981000106', desired_date: date });
         let attempts = 0;
+        const notify = t.mock.fn(async () => true);
         const overrides = {
             date,
+            telegramAlert: { send: notify },
             api: {
                 listarProfissionaisDisponiveis: async () => [{ id: 5, name: 'Gelson' }],
                 listarServicios: async () => [{ id: 2, nombre: 'Corte de Pelo' }],
@@ -996,6 +1001,8 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.equal(await waitlistService.check(overrides), 0);
         assert.equal(await waitlistService.check(overrides), 0);
         assert.equal(attempts, 1);
+        assert.equal(notify.mock.callCount(), 1);
+        assert.match(notify.mock.calls[0].arguments[1], /avisar_vaga[\s\S]*delivery_uncertain/);
     });
 
     it('deduplicates current user turn, preserves prior image history, and filters Gemini 3 thought parts', async () => {
@@ -2900,6 +2907,41 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
             assert.deepEqual(await client.listarMinhasCitas(phone), []);
         });
 
+        it('não confirma a troca se o Urutau responder sucesso mas mantiver a reserva antiga ativa', async (t) => {
+            const { client, posts } = setup(t);
+            const original = await client.addAppointment(booking);
+            t.mock.method(client, '_cancelAppointment', async () => ({ success: true }));
+            const move = {
+                phone, citaIdAntiga: original.id_agendamento, nuevaFecha: fecha, nuevoHorario: '07:30',
+                employeeId: 7, servicioId: 1, clienteNome: booking.Cliente_Nome
+            };
+            for (let i = 0; i < 2; i++) {
+                const result = await client.reagendarCita(move, { operationId: 'move-still-active' });
+                assert.equal(result.partial, true);
+                assert.equal(result.old_cancelled, false);
+                assert.equal(result.cancellation_reason, 'needs_review');
+            }
+            assert.equal(posts.length, 6);
+        });
+
+        it('bloqueia o sucesso e alerta se restar uma parte ativa do combo após cancelar pelo WhatsApp', async (t) => {
+            const { client, citas } = setup(t);
+            const original = await client.addAppointment(booking);
+            const send = t.mock.fn(async () => true);
+            const remove = t.mock.method(client, '_cancelAppointment', async (id) => {
+                if (id !== 8602) citas.find((c) => c.cita_id === id).estado = 'cancelada';
+                return { success: true };
+            });
+            const result = await aiService.executeTool('cancelar_cita', { cita_id: original.id_agendamento }, {
+                phone, apiService: client, sessionService, telegramAlert: { send }
+            });
+            assert.equal(result.reason, 'needs_review');
+            assert.equal(send.mock.callCount(), 1);
+            assert.match(send.mock.calls[0].arguments[1], /ainda consta ativa/);
+            assert.equal((await client.cancelarCitaPorIdForPhone(phone, original.id_agendamento)).reason, 'needs_review');
+            assert.equal(remove.mock.callCount(), 3);
+        });
+
         it('desfaz apenas as partes recém-gravadas quando o terceiro serviço é recusado', async (t) => {
             const state = setup(t);
             state.refuse = 3;
@@ -3026,6 +3068,98 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         });
     });
 
+    it('corta o minuto atual após ler a agenda e antes de enviar o POST no fuso de Assunção', async (t) => {
+        const day = '2026-12-22';
+        t.mock.timers.enable({ apis: ['Date'], now: Date.parse(day + 'T07:09:59-03:00') });
+        const client = new apiService.constructor();
+        client.branchId = 1;
+        t.mock.method(client, 'listarServicios', async () => [{ id: 1, duracion: 25 }]);
+        t.mock.method(client, '_fetchWithTimeout', async () => ({ success: true, data: { disponibilidad: [{
+            fecha: day, slots: [{ hora_inicio: '07:00', hora_fin: '08:00', disponible: true }]
+        }] } }));
+        t.mock.method(client, 'getReporteDiario', async () => {
+            t.mock.timers.setTime(Date.parse(day + 'T07:20:00-03:00'));
+            return [];
+        });
+        const slots = await client.getAvailableSlots(day, 7, 1, { requireVerified: true, includeAllStarts: true });
+        assert.equal(slots[0], '07:21');
+        const post = t.mock.method(global, 'fetch', async () => { throw Error('Não deve gravar'); });
+        for (const horaInicio of ['07:10:00', '07:20:00']) {
+            assert.equal((await client._postAppointment({}, { apiDate: day, horaInicio })).reason, 'booking_conflict');
+        }
+        assert.equal(post.mock.callCount(), 0);
+        t.mock.timers.setTime(Date.parse('2026-12-23T00:00:00-03:00'));
+        assert.deepEqual(await client.getAvailableSlots(day, 7, 1), []);
+    });
+
+    it('substitui sugestão passada da IA e preserva o mesmo horário amanhã', async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-22T07:20:30-03:00') });
+        const assistant = new aiService.constructor();
+        const api = { getAvailableSlots: async () => ['07:10', '07:20', '07:30'], listarServicios: async () => [{ id: 1, duracion: 25 }] };
+        t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+        t.mock.method(assistant, '_getModelsForProvider', () => ['test']);
+        t.mock.method(assistant, '_runGeminiLoop', async (system, history, user, ctx) => {
+            await assistant.executeTool('consultar_disponibilidad', { fecha: '2026-12-22', profesional_id: 7, servicio_id: 1 }, ctx);
+            return 'Sugiro 7:10.';
+        });
+        const reply = await assistant.processTurn({ phone: '595981000197', lang: 'pt', text: 'Hoje', context: { apiService: api, sessionService } });
+        assert.doesNotMatch(reply.reply, /7:10|7:20/);
+        assert.match(reply.reply, /07:30/);
+        const tomorrow = await assistant.executeTool('consultar_disponibilidad', {
+            fecha: '2026-12-23', profesional_id: 7, servicio_id: 1
+        }, { apiService: api });
+        assert.ok(tomorrow.slots.includes('07:10'));
+    });
+
+    it('troca 22/12 13:15 por 23/12 13:55 sem desviar para criação quando o cliente envia apenas a hora', async (t) => {
+        const phone = '595981000198';
+        const original = { data: '2099-12-22', horario: '13:15', id_agendamento: 901, profesional_id: 1, servicio_id: 1,
+            servicios_ids: [1, 2], cliente_nome: 'Cliente Teste', servicio_nome: 'Corte de Pelo + Barba', cancelable: true };
+        const move = t.mock.fn(async () => ({ success: true, old_cancelled: true, id_agendamento: 902 }));
+        const create = t.mock.fn();
+        const api = {
+            listarMinhasCitas: async () => [original], getAvailableSlots: async () => ['13:55'],
+            listarServicios: async () => [{ id: 1, duracion: 25 }, { id: 2, duracion: 15 }],
+            listarProfissionaisDisponiveis: async () => [{ id: 1, name: 'Vitor' }],
+            reagendarCita: move, addAppointment: create
+        };
+        await sessionService.upsertCustomer(phone, { preferred_lang: 'pt' });
+        const receive = (body) => flowController.handleMessage({ from: phone + '@s.whatsapp.net', body }, {
+            apiService: api, sessionService, aiService, whatsapp: { sendText: async () => true },
+            reminderService: { scheduleReminder: async () => {}, cancelTimer: () => {} }
+        });
+        await receive('Quero reagendar do dia 22/12/2099 às 13:15 para 23/12/2099');
+        const pending = await receive('13:55');
+        assert.match(pending.reply, /13:15.*13:55/);
+        assert.equal(move.mock.callCount(), 0);
+        assert.match((await receive('Sim')).reply, /anterior foi cancelada/);
+        assert.equal(move.mock.callCount(), 1);
+        assert.deepEqual(move.mock.calls[0].arguments[0], {
+            phone, citaIdAntiga: 901, nuevaFecha: '2099-12-23', nuevoHorario: '13:55',
+            employeeId: 1, servicioId: 1, servicioIds: [1, 2], clienteNome: 'Cliente Teste'
+        });
+        assert.equal(create.mock.callCount(), 0);
+    });
+
+    it('exige selecionar a origem entre duas reservas e permite desistir sem gravar', async () => {
+        const { handleMove } = require('../services/rescheduleFlow');
+        const phone = '595981000199';
+        const api = {
+            listarMinhasCitas: async () => [1, 2].map((id) => ({
+                data: '2099-12-22', horario: id === 1 ? '13:15' : '15:00', id_agendamento: id,
+                servicio_id: 1, profesional_id: 7, servicio_nome: 'Corte', funcionario_nome: 'Vitor'
+            })),
+            getAvailableSlots: async () => ['13:55']
+        };
+        const receive = async (text) => handleMove(text, await sessionService.getSession(phone), {
+            phone, sessionService, apiService: api, lang: 'es'
+        }, text === '1');
+        assert.match(await receive('Quiero cambiar mi cita para 23/12/2099 a las 13:55'), /Qué cita/);
+        assert.match(await receive('1'), /13:15.*13:55/);
+        assert.match(await receive('No'), /Conservé/);
+        assert.equal((await sessionService.getSession(phone)).step, 'START');
+    });
+
     it('aiService forwards servicios_ids to consultar_disponibilidad and combines names in crear_reserva', async () => {
         const phone = '595981000095';
         let capturedArgs = null;
@@ -3138,6 +3272,171 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.match(directReplyService.formatPeriodSummary(['13:15'], 'es', 'morning'), /No hay turnos por la mañana.*13:15/);
     });
 
+    it('sugere um início de cada lado da reserva sem misturar turnos quando há opções no mesmo período', () => {
+        const { suggestions } = directReplyService;
+        const free = ['07:00','07:05','07:10','07:15','07:20','07:25','08:00','08:05','13:15'];
+        assert.deepEqual(suggestions(free, '07:30'), ['07:25', '08:00']);
+        assert.deepEqual(suggestions(free, '08:00'), ['08:00']);
+        assert.deepEqual(suggestions(free, '13:30'), ['13:15']);
+        assert.deepEqual(suggestions([], '07:30'), []);
+        assert.deepEqual(suggestions(['07:23','07:24','07:25','08:02'], '07:31'), ['07:25','08:02']);
+    });
+
+    it('entende a preferência em português e espanhol e faz uma pergunta direta com uma vaga', () => {
+        const { periodChoice, formatPeriodSummary } = directReplyService;
+        assert.equal(periodChoice('Prefiro pela manhã, por favor!'), 'morning');
+        assert.equal(periodChoice('Prefiero por la tarde'), 'afternoon');
+        assert.equal(periodChoice('Pode ser à tarde'), 'afternoon');
+        assert.equal(periodChoice('Amanhã'), null);
+        assert.equal(periodChoice('Quero de manhã ou à tarde'), null);
+        assert.match(formatPeriodSummary(['08:00'], 'pt'), /08:00.*serve para você/);
+        assert.match(formatPeriodSummary(['13:55'], 'es'), /13:55.*Te sirve/);
+        assert.doesNotMatch(formatPeriodSummary([], 'pt'), /undefined|\d\d:\d\d/);
+    });
+
+    it('bloqueia uma faixa inventada pela IA mesmo se os dois extremos estiverem livres', async (t) => {
+        const free = ['07:00','07:01','07:02','07:03','07:04','07:05','08:00','08:01','08:02'];
+        assert.equal(directReplyService.crossesGap('De 07:00 a 07:05', free), false);
+        assert.equal(directReplyService.crossesGap('De 7:00 hasta las 08:02', free), true);
+        const assistant = new aiService.constructor();
+        const api = { getAvailableSlots: async () => free, listarServicios: async () => [{ id: 1, duracion: 25 }] };
+        const send = t.mock.fn(async () => true);
+        t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+        t.mock.method(assistant, '_getModelsForProvider', () => ['test']);
+        t.mock.method(assistant, '_runGeminiLoop', async (system, history, user, ctx) => {
+            await assistant.executeTool('consultar_disponibilidad', { fecha: '2099-12-22', profesional_id: 7, servicio_id: 1 }, ctx);
+            return 'Tenho horários das *07:00* às *08:02*.';
+        });
+        const result = await assistant.processTurn({ phone: '595981000291', lang: 'pt', text: 'Prefiro pela manhã',
+            context: { apiService: api, sessionService, telegramAlert: { send } } });
+        assert.match(result.reply, /07:00 às 07:05\n• 08:00 às 08:02/);
+        assert.equal(send.mock.callCount(), 1);
+    });
+
+    describe('Alertas de falhas percebidas pelo cliente', () => {
+        it('bloqueia confirmação inventada sem operação no Urutau, em português e espanhol', async (t) => {
+            const assistant = new aiService.constructor();
+            const send = t.mock.fn(async () => true);
+            t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+            t.mock.method(assistant, '_getModelsForProvider', () => ['test']);
+            const replies = ['Seu agendamento foi cancelado com sucesso!', '¡Cita confirmada!'];
+            t.mock.method(assistant, '_runGeminiLoop', async () => replies.shift());
+            for (const lang of ['pt', 'es']) {
+                const result = await assistant.processTurn({
+                    phone: '595981000221', text: 'Ok', lang, context: { sessionService, telegramAlert: { send } }
+                });
+                assert.match(result.reply, /conferido|verificación/);
+            }
+            assert.equal(send.mock.callCount(), 2);
+            assert.match(send.mock.calls[0].arguments[1], /unverified_success/);
+        });
+
+        it('mantém a falha de cancelamento e envia apenas um alerta mesmo se a IA alegar sucesso', async (t) => {
+            const assistant = new aiService.constructor();
+            const send = t.mock.fn(async () => true);
+            t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+            t.mock.method(assistant, '_getModelsForProvider', () => ['test']);
+            t.mock.method(assistant, '_runGeminiLoop', async (system, history, user, ctx) => {
+                await assistant._executeToolWithMutationCap('cancelar_cita', { cita_id: 712 }, ctx, { mutationsUsed: 0 });
+                return 'Agendamento cancelado!';
+            });
+            const result = await flowController.handleMessage({ from: '595981000222@s.whatsapp.net', body: 'Quero cancelar minha reserva' }, {
+                sessionService, aiService: assistant, apiService: { listarMinhasCitas: async () => [] },
+                whatsapp: { sendText: async () => true }, telegramAlert: { send }
+            });
+            assert.match(result.reply, /não foi possível cancelar|error al cancelar/i);
+            assert.equal(send.mock.callCount(), 1);
+            const [type, details, options] = send.mock.calls[0].arguments;
+            assert.equal(type, 'ERRO AO CANCELAR');
+            assert.match(details, /cita_id=712/);
+            assert.match(options.traceId, /^ERR-/);
+        });
+
+        it('avisa sobre consulta indisponível sem gerar alerta por agenda simplesmente cheia', async (t) => {
+            const send = t.mock.fn(async () => { throw Error('Telegram offline'); });
+            let offline = false;
+            const deps = {
+                sessionService, telegramAlert: { send }, whatsapp: { sendText: async () => true },
+                apiService: {
+                    listarServicios: async () => [{ id: 1, nombre: 'Corte de Pelo' }],
+                    listarProfissionaisDisponiveis: async () => [{ id: 7, name: 'Vitor' }],
+                    getAvailableSlots: async () => { if (offline) throw Error('Timeout'); return []; }
+                }
+            };
+            const receive = () => flowController.handleMessage({
+                from: '595981000223@s.whatsapp.net', body: 'Quais horários 2099-12-28 para corte de cabelo com Vitor?'
+            }, deps);
+            await receive();
+            assert.equal(send.mock.callCount(), 0);
+            offline = true;
+            assert.match((await receive()).reply, /instabilidade|inconveniente/);
+            assert.equal(send.mock.callCount(), 1);
+            assert.match(send.mock.calls[0].arguments[1], /API_ERROR/);
+        });
+
+        it('avisa quando o WhatsApp não aceita a resposta sem repetir o envio', async (t) => {
+            const send = t.mock.fn(async () => true);
+            const sendText = t.mock.fn(async () => ({ success: false }));
+            await flowController.handleMessage({ from: '595981000224@s.whatsapp.net', body: 'Oi' }, {
+                sessionService, telegramAlert: { send }, whatsapp: { sendText }, apiService: {},
+                aiService: { processTurn: async () => ({ reply: 'Olá!' }) }
+            });
+            assert.equal(sendText.mock.callCount(), 1);
+            assert.equal(send.mock.callCount(), 1);
+            assert.match(send.mock.calls[0].arguments[1], /delivery_uncertain/);
+        });
+
+        it('avisa sobre falha de entrega do lembrete com o ID da reserva', async (t) => {
+            const send = t.mock.method(telegramAlert, 'send', async () => true);
+            t.mock.method(apiService, 'getReporteDiario', async () => [{ cita_id: 717, estado: 'pendiente' }]);
+            t.mock.method(whatsappService, 'sendText', async () => null);
+            await reminderService.triggerReminder(717, '595981000225', '14:00', 'Vitor');
+            assert.equal(send.mock.callCount(), 1);
+            assert.match(send.mock.calls[0].arguments[1], /enviar_lembrete[\s\S]*cita_id=717/);
+        });
+
+        it('mantém o lembrete em memória e alerta se a gravação falhar', async (t) => {
+            const reminders = new reminderService.constructor();
+            const send = t.mock.method(telegramAlert, 'send', async () => true);
+            t.mock.method(sessionService, 'addReminder', async () => false);
+            t.mock.method(reminders, '_toAsuncionEpochMs', () => Date.now() + 3600000);
+            t.after(() => reminders.cancelTimer(718));
+            await reminders.scheduleReminder(718, '595981000226', '2099-12-28', '14:00:00', 'Vitor');
+            assert.ok(reminders.activeTimers.has('718'));
+            assert.equal(send.mock.callCount(), 1);
+            assert.match(send.mock.calls[0].arguments[1], /persistence_failed[\s\S]*cita_id=718/);
+        });
+
+        it('não dispara antes da hora nem perde o lembrete de uma reserva a 30 dias', (t) => {
+            t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+            const reminders = new reminderService.constructor();
+            const trigger = t.mock.method(reminders, 'triggerReminder', async () => {});
+            const delay = 30 * 86400000;
+            reminders.setTimer(719, '595981000227', Date.now() + delay, '14:00', 'Vitor');
+            t.mock.timers.tick(2147483647);
+            assert.equal(trigger.mock.callCount(), 0);
+            t.mock.timers.tick(delay - 2147483647);
+            assert.equal(trigger.mock.callCount(), 1);
+        });
+
+        it('não duplica alertas simultâneos, oculta credenciais e aceita nova tentativa após ok falso', async (t) => {
+            const service = new telegramAlert.constructor();
+            t.mock.method(service, 'getConfig', () => ({ enabled: true, token: 'test', chatId: 'test' }));
+            const requests = [];
+            t.mock.method(global, 'fetch', async (url, options) => {
+                requests.push(JSON.parse(options.body));
+                return Response.json({ ok: requests.length > 1 });
+            });
+            const notify = () => service.send('ERRO', 'Bearer secret-value sk-testSecret123 X-Tenant-Key: secret-tenant');
+            assert.deepEqual(await Promise.all([notify(), notify()]), [false, false]);
+            assert.equal(requests.length, 1);
+            assert.doesNotMatch(requests[0].text, /secret-value|testSecret123|secret-tenant/);
+            assert.equal(await notify(), true);
+            assert.equal(await notify(), false);
+            assert.equal(requests.length, 2);
+        });
+    });
+
     it('records structured error logs with secret redaction, attaches traceId to Telegram alerts, and exposes protected GET /admin/logs', async () => {
         const errorLogService = require('../services/errorLogService');
         const originalFetch = global.fetch;
@@ -3234,5 +3533,123 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
             if (origEnabled === undefined) delete process.env.TELEGRAM_ALERTS_ENABLED; else process.env.TELEGRAM_ALERTS_ENABLED = origEnabled;
             if (origAdminToken === undefined) delete process.env.ADMIN_LOGS_TOKEN; else process.env.ADMIN_LOGS_TOKEN = origAdminToken;
         }
+    });
+
+    it('retries GET on 502, falls back to stale catalog cache, and treats 404 CLIENTE_NOT_FOUND as empty list', async () => {
+        const originalFetch = global.fetch;
+        const origBranchId = apiService.branchId;
+        const origServicesCache = apiService._servicesCache;
+        const origEmployeesCache = apiService._employeesCache;
+        const errorLogService = require('../services/errorLogService');
+
+        apiService.branchId = 1;
+        let attempts = 0;
+        global.fetch = async (url) => {
+            attempts++;
+            if (String(url).includes('/agenda/reservas')) {
+                return new Response(JSON.stringify({ error: 'CLIENTE_NOT_FOUND', message: 'No encontrado' }), { status: 404 });
+            }
+            if (attempts === 1) {
+                return new Response('Bad Gateway', { status: 502 });
+            }
+            return new Response(JSON.stringify({ success: true, data: { ok: true } }), { status: 200 });
+        };
+
+        try {
+            // 1. GET retries 502 and succeeds on attempt 2
+            const res = await apiService._fetchWithTimeout('https://studioferreira.codeart.com.py/api/v1/info');
+            assert.equal(res.success, true);
+            assert.equal(attempts, 2);
+
+            // 2. 404 CLIENTE_NOT_FOUND returns [] even with strict: true and logs no URUTAU_API error
+            const beforeLogs = await errorLogService.query({ category: 'URUTAU_API', limit: 20 });
+            const citas = await apiService.listarMinhasCitas('595981000199', { strict: true });
+            assert.deepEqual(citas, []);
+            const afterLogs = await errorLogService.query({ category: 'URUTAU_API', limit: 20 });
+            assert.equal(afterLogs.length, beforeLogs.length);
+
+            // 3. Stale catalog cache fallback when Urutau returns 502 across all retries
+            apiService._servicesCache = { data: [{ id: 1, nombre: 'Corte de Pelo', duracion: 25 }], expiresAt: 0 };
+            apiService._employeesCache = { data: [{ id: 1, name: 'Vitor Gonzalves' }], expiresAt: 0 };
+            global.fetch = async () => new Response('Bad Gateway', { status: 502 });
+
+            const svcs = await apiService.listarServicios(1, true);
+            const pros = await apiService.listarProfissionaisDisponiveis(null, true);
+            assert.equal(svcs[0].nombre, 'Corte de Pelo');
+            assert.equal(pros[0].name, 'Vitor Gonzalves');
+        } finally {
+            global.fetch = originalFetch;
+            apiService.branchId = origBranchId;
+            apiService._servicesCache = origServicesCache;
+            apiService._employeesCache = origEmployeesCache;
+        }
+    });
+
+    it('resolves visual numero_cita codes (2026001796 / CITA-2026-001796) in cancelar_cita confirmation and preserves pendingBooking on transient failure', async () => {
+        const phone = '595981000198';
+        const mockApi = {
+            listarMinhasCitas: async () => [{
+                id_agendamento: 1796,
+                numero_cita: 'CITA-2026-001796',
+                data: '2099-12-23',
+                horario: '14:00',
+                funcionario_nome: 'Vitor Gonzalves',
+                cancelable: true
+            }]
+        };
+
+        const cancelPending = await aiService.executeTool('cancelar_cita', { cita_id: 2026001796 }, {
+            phone,
+            lang: 'es',
+            apiService: mockApi,
+            sessionService,
+            guardrailService,
+            reminderService: { cancelTimer: () => {} },
+            requireCancelConfirmation: true
+        });
+        assert.equal(cancelPending.pending_confirmation, true);
+        assert.equal(cancelPending.summary.cita_id, 1796);
+
+        // Preserve AWAITING_BOOKING_CONFIRMATION when crear_reserva throws Agenda indisponível
+        const futureDate = '2099-12-30';
+        await sessionService.saveSession(phone, {
+            step: 'AWAITING_BOOKING_CONFIRMATION',
+            data: {
+                pendingBooking: {
+                    cliente_nome: 'José Otazu',
+                    profesional_id: 1,
+                    profesional_nome: 'Vitor Gonzalves',
+                    servicio_id: 1,
+                    servicio_nome: 'Corte de Pelo',
+                    fecha: futureDate,
+                    hora_inicio: '13:15',
+                    observaciones: ''
+                }
+            }
+        });
+
+        const fakeWa = { sendText: async () => ({ sent: true }) };
+        const res = await flowController.handleMessage(
+            { from: `${phone}@s.whatsapp.net`, body: 'Si', isGroupMsg: false },
+            {
+                sessionService,
+                whatsapp: fakeWa,
+                apiService: {
+                    listarServicios: async () => [{ id: 1, nombre: 'Corte de Pelo', duracion: 25 }],
+                    listarProfissionaisDisponiveis: async () => [{ id: 1, name: 'Vitor Gonzalves' }]
+                },
+                guardrailService,
+                debounceService,
+                aiService: {
+                    ...aiService,
+                    executeTool: async () => { throw new Error('Agenda indisponível'); }
+                },
+                reminderService
+            }
+        );
+        assert.equal(res.status, 'booking_confirm_retry_needed');
+        const preserved = await sessionService.getSession(phone);
+        assert.equal(preserved.step, 'AWAITING_BOOKING_CONFIRMATION');
+        assert.equal(preserved.data.pendingBooking.hora_inicio, '13:15');
     });
 });

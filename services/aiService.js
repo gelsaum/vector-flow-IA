@@ -4,18 +4,28 @@ const defaultGuardrailService = require('./guardrailService');
 const defaultReminderService = require('./reminderService');
 const defaultTelegramAlert = require('./telegramAlert');
 const errorLogService = require('./errorLogService');
+const { reportFailure } = require('./operationAlert');
 const msgs = require('../constants/messages');
-const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
+const { getAsuncionDateTimeParts, formatUrutauPhone, isFutureStart } = require('./phoneUtils');
 const { getBusinessConfig } = require('./businessConfig');
 const { formatProfessionalName } = require('./professionalName');
 const { localizeServiceName } = require('./serviceLocalization');
 const { parseWaitlistTime } = require('./waitlistService');
 const { recordLlmRequest } = require('./aiMetrics');
 const { parseBookingRequest, bookingSchedule, selectBookingTime } = require('./bookingPreference');
-const { exactTime, suggestions, formatPeriodSummary, periodChoice } = require('./directReplyService');
+const { exactTime, suggestions, formatPeriodSummary, periodChoice, crossesGap } = require('./directReplyService');
 
 const MAX_TOOL_ROUNDS = 5;
 const MUTATING_TOOLS = new Set(['crear_reserva', 'cancelar_cita', 'reagendar_cita']);
+
+function claimedAction(reply) {
+    const text = String(reply || '').replace(/[*_]/g, '').toLowerCase();
+    const match = text.match(/\b(?:agendamento|reserva|cita|turno|horário)\s+(?:(?:foi|está|ha sido|quedó)\s+)?(cancelad|reagendad|remarcad|reprogramad|confirmad|agendad|reservad)[oa]\b/);
+    if (!match) return null;
+    if (match[1] === 'cancelad') return 'cancelar_cita';
+    if (match[1].startsWith('re') && match[1] !== 'reservad') return 'reagendar_cita';
+    return 'crear_reserva';
+}
 
 const TOOL_DEFINITIONS = [
     {
@@ -426,7 +436,7 @@ REGRAS ESTRITAS:
                 error: `No hay horarios disponibles para ${fecha} con ese profesional/servicio. Pide al cliente elegir otra fecha.`
             };
         }
-        if (!availableSlots.includes(hhmm)) {
+        if (!isFutureStart(fecha, hhmm) || !availableSlots.includes(hhmm)) {
             const alternatives = suggestions(availableSlots, hhmm);
             return {
                 ok: false, alternatives,
@@ -437,26 +447,23 @@ REGRAS ESTRITAS:
         return { ok: true, proId, svcId, servicioIds: normalizedServiceIds, hhmm, cleanName };
     }
 
-    async _notifyUserActionError(telegramAlert, tipo, { phone, action, reason, detail, summary } = {}) {
-        const { traceId } = await errorLogService.record({
-            category: tipo || 'USER_ACTION',
-            phone,
-            action,
-            message: `${reason || 'error'}: ${detail || 'Sem detalhes'}`,
-            details: summary ? { summary } : null
-        });
-        if (!telegramAlert || typeof telegramAlert.send !== 'function') return;
-        const lines = [
-            `Cliente: ${phone || 'N/A'}`,
-            `Ação: ${action || 'N/A'}`,
-            `Motivo: ${reason || 'error'}`,
-            `Detalhe: ${detail || 'Sem detalhes'}`
-        ];
-        if (summary) lines.push(`Dados: ${summary}`);
-        const cooldownKey = `${tipo}:${phone || 'unknown'}:${reason || 'error'}`;
-        await Promise.resolve().then(() =>
-            telegramAlert.send(tipo, lines.join('\n'), { cooldownKey, cooldownMs: 30 * 1000, traceId })
-        ).catch(() => {});
+    _findMatchingAppointment(citas, rawCitaId) {
+        const rawStr = String(rawCitaId ?? '').trim();
+        if (!rawStr) return null;
+        const numId = Number(rawCitaId);
+        const rawDigits = rawStr.replace(/\D/g, '');
+        return (citas || []).find((c) => {
+            const actualId = Number(c.id_agendamento ?? c.cita_id);
+            if (Number.isInteger(numId) && numId > 0 && actualId === numId) return true;
+            if (!c.numero_cita) return false;
+            if (String(c.numero_cita).trim().toUpperCase() === rawStr.toUpperCase()) return true;
+            const codeDigits = String(c.numero_cita).replace(/\D/g, '');
+            return Boolean(rawDigits && codeDigits && codeDigits === rawDigits);
+        }) || null;
+    }
+
+    _notifyUserActionError(telegramAlert, tipo, data) {
+        return reportFailure(tipo, data, telegramAlert);
     }
 
     async executeTool(name, args = {}, context = {}) {
@@ -494,9 +501,12 @@ REGRAS ESTRITAS:
                     if (!svcIds) return { error: 'servicios_ids inválidos.' };
                     const primarySvcId = svcIds[0] || null;
                     const requested = exactTime(rawUserText) || exactTime(args.hora_inicio);
-                    const allSlots = await apiService.getAvailableSlots(args.fecha, proId, primarySvcId, {
+                    const returned = await apiService.getAvailableSlots(args.fecha, proId, primarySvcId, {
                         servicioIds: svcIds, requireVerified: true, includeAllStarts: true
                     });
+                    const now = getAsuncionDateTimeParts();
+                    const allSlots = returned.filter((time) => isFutureStart(args.fecha, time, now));
+                    context.checkedSlots?.set(args.fecha, allSlots);
                     const slots = suggestions(allSlots, requested);
                     if (primarySvcId) context.onAvailability?.({
                         fecha: args.fecha, profesional_id: proId, servicio_id: primarySvcId, servicios_ids: svcIds
@@ -519,7 +529,8 @@ REGRAS ESTRITAS:
                     };
                 }
                 case 'consultar_mis_citas': {
-                    const citas = await apiService.listarMinhasCitas(phone);
+                    const citas = await apiService.listarMinhasCitas(phone, { strict: true });
+                    context.readAppointments = citas.length > 0;
                     return { citas };
                 }
                 case 'crear_reserva': {
@@ -624,6 +635,9 @@ REGRAS ESTRITAS:
                             );
                         } catch (err) {
                             console.error('[AiService] Erro ao agendar lembrete:', err.message);
+                            await reportFailure('ERRO NO LEMBRETE', {
+                                phone, action: 'agendar_lembrete', reason: err.name, summary: `cita_id=${res.id_agendamento}`
+                            }, telegramAlert);
                         }
                     }
                     return res;
@@ -631,8 +645,9 @@ REGRAS ESTRITAS:
                 case 'cancelar_cita': {
                     const motivo = sanitizeUntrustedText(args.motivo || 'Cancelado via Bot IA WhatsApp', 180);
                     if (context.requireCancelConfirmation) {
-                        const safeCitaId = Number(args.cita_id);
-                        if (!Number.isInteger(safeCitaId) || safeCitaId <= 0) {
+                        const rawCitaStr = String(args.cita_id ?? '').trim();
+                        const rawDigits = rawCitaStr.replace(/\D/g, '');
+                        if (!/^(?:CITA-\d{4}-)?\d+$/i.test(rawCitaStr) || !rawDigits || Number(rawDigits) <= 0) {
                             await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
                                 phone,
                                 action: 'cancelar_cita',
@@ -643,17 +658,18 @@ REGRAS ESTRITAS:
                             return { success: false, reason: 'invalid_id', message: 'ID de cita inválido.' };
                         }
                         const citas = await apiService.listarMinhasCitas(phone);
-                        const match = (citas || []).find((c) => Number(c.id_agendamento ?? c.cita_id) === safeCitaId);
+                        const match = this._findMatchingAppointment(citas, args.cita_id);
                         if (!match) {
                             await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
                                 phone,
                                 action: 'cancelar_cita',
                                 reason: 'forbidden_or_not_found',
                                 detail: 'Cita no encontrada para este cliente (etapa de confirmação).',
-                                summary: `cita_id=${safeCitaId}`
+                                summary: `cita_id=${rawCitaStr}`
                             });
                             return { success: false, reason: 'forbidden_or_not_found', message: 'Cita no encontrada para este cliente.' };
                         }
+                        const safeCitaId = Number(match.id_agendamento ?? match.cita_id);
                         if (match.cancelable === false) {
                             await this._notifyUserActionError(telegramAlert, 'ERRO AO CANCELAR', {
                                 phone,
@@ -702,8 +718,10 @@ REGRAS ESTRITAS:
                         try {
                             reminderService.cancelTimer(args.cita_id);
                             await sessionService.deleteReminder(args.cita_id);
-                        } catch {
-                            // non-fatal
+                        } catch (error) {
+                            await reportFailure('ERRO NO LEMBRETE', {
+                                phone, action: 'remover_lembrete', reason: error.name, summary: `cita_id=${args.cita_id}`
+                            }, telegramAlert);
                         }
                         if (res.fecha && typeof onSlotFreed === 'function') {
                             await onSlotFreed(res.fecha);
@@ -722,7 +740,7 @@ REGRAS ESTRITAS:
                     }, apiService, phone);
                     if (!check.ok) {
                         console.warn(`[AiService] Validação reagendar_cita rejeitada: ${check.error}`);
-                        return { success: false, reason: 'validation_error', message: check.error };
+                        return { success: false, reason: 'validation_error', message: check.error, alternatives: check.alternatives };
                     }
 
                     const res = await apiService.reagendarCita({
@@ -735,7 +753,7 @@ REGRAS ESTRITAS:
                         ...(check.servicioIds.length > 1 ? { servicioIds: check.servicioIds } : {}),
                         clienteNome: check.cleanName
                     }, { operationId: context.operationId });
-                    const partial = res.partial === true || (res.success && res.old_cancelled === false);
+                    const partial = res.partial === true || (res.success && res.old_cancelled !== true);
                     if (partial) {
                         await this._notifyUserActionError(telegramAlert, 'ERRO AO REAGENDAR', {
                             phone,
@@ -773,6 +791,9 @@ REGRAS ESTRITAS:
                             }
                         } catch (err) {
                             console.error('[AiService] Erro ao atualizar lembrete no reagendamento:', err.message);
+                            await reportFailure('ERRO NO LEMBRETE', {
+                                phone, action: 'atualizar_lembrete', reason: err.name, summary: `cita_id=${res.id_agendamento}`
+                            }, telegramAlert);
                         }
                     }
                     return partial ? { ...res, success: false, partial: true, reason: 'old_not_cancelled' } : res;
@@ -795,6 +816,9 @@ REGRAS ESTRITAS:
                         servicio_id: Number.isInteger(Number(args.servicio_id)) ? Number(args.servicio_id) : null,
                         lang
                     });
+                    if (!waitlistId) await reportFailure('ERRO NA LISTA DE ESPERA', {
+                        phone, action: name, reason: 'waitlist_save_failed', summary: `data=${args.desired_date}`
+                    }, telegramAlert);
                     return { success: Boolean(waitlistId), waitlist_id: waitlistId };
                 }
                 case 'registrar_desvio_escopo': {
@@ -950,7 +974,7 @@ Customer language hint: ${lang}`;
                     : `¿Confirmas la cancelación de esta cita? ${details}`;
             }
             const details = [summary.cliente_nome, summary.servicio_nome, summary.profesional_nome, summary.fecha,
-                summary.hora_inicio, summary.observaciones].filter(Boolean).join(' · ');
+            summary.hora_inicio, summary.observaciones].filter(Boolean).join(' · ');
             return isPt ? `Você confirma este agendamento? ${details}` : `¿Confirmas esta cita? ${details}`;
         }
         if (last.name === 'cancelar_cita') {
@@ -1025,6 +1049,7 @@ Customer language hint: ${lang}`;
             lang,
             hasAudio,
             rawUserText: text,
+            checkedSlots: new Map(),
             completedMutations,
             requireBookingConfirmation: context.requireBookingConfirmation !== undefined
                 ? context.requireBookingConfirmation
@@ -1044,6 +1069,49 @@ Customer language hint: ${lang}`;
                     const lastMutation = completedMutations[completedMutations.length - 1];
                     if (lastMutation?.result.partial === true || lastMutation?.result.reason === 'needs_review') {
                         return { reply: this._formatCompletedMutationReply(completedMutations, lang), provider, model };
+                    }
+                    if (toolContext.failedAction && !lastMutation) {
+                        const key = toolContext.failedAction === 'cancelar_cita' ? 'CANCEL_ERROR' : 'API_ERROR';
+                        return { reply: msgs.getLocalized(lang, key), provider, model };
+                    }
+                    const claim = claimedAction(reply);
+                    const existingBooking = toolContext.readAppointments && !lastMutation && claim === 'crear_reserva';
+                    if (claim && !existingBooking && (!lastMutation?.result.success || claim !== lastMutation.name)) {
+                        await reportFailure('RESPOSTA INCORRETA BLOQUEADA', {
+                            phone, action: claim, reason: 'unverified_success',
+                            detail: 'A IA indicou sucesso sem confirmação correspondente do Urutau.'
+                        }, context.telegramAlert);
+                        return { reply: lastMutation ? this._formatCompletedMutationReply(completedMutations, lang)
+                            : msgs.getLocalized(lang, 'APPOINTMENT_REVIEW'), provider, model };
+                    }
+                    if (reply && !lastMutation && !toolContext.readAppointments) {
+                        const now = getAsuncionDateTimeParts();
+                        const times = [...reply.matchAll(/\b([01]?\d|2[0-3])[:h.]([0-5]\d)\b/gi)];
+                        const checked = toolContext.checkedSlots;
+                        const mentioned = times.map(([, h, m]) => h.padStart(2, '0') + ':' + m);
+                        if (checked.size && mentioned.length) {
+                            const days = [...checked].map(([day, slots]) =>
+                                [day, slots.filter((slot) => isFutureStart(day, slot, now))]);
+                            if (days.length > 1 || mentioned.some((time) => !days[0][1].includes(time))
+                                || crossesGap(reply, days[0][1])) {
+                                if (days.length === 1 && !/indispon[ií]vel|no est[aá] disponible|ocupad[oa]|n[aã]o est[aá] dispon/i.test(reply)) {
+                                    await reportFailure('RESPOSTA INCORRETA BLOQUEADA', {
+                                        phone, action: 'consultar_disponibilidad', reason: 'unverified_slot',
+                                        summary: `data=${days[0][0]} horários=${mentioned.join(', ')}`
+                                    }, context.telegramAlert);
+                                }
+                                return { reply: days.map(([day, free]) =>
+                                    day + '\n' + formatPeriodSummary(free, lang, periodChoice(text))).join('\n\n'), provider, model };
+                            }
+                        } else if (mentioned.some((time) => !isFutureStart(now.dateStr, time, now))
+                            && /\b(hoje|hoy|vaga|dispon[ií]vel|disponible|sugiro|sugiero|livre|libre)\b/i.test(reply)) {
+                            await reportFailure('RESPOSTA INCORRETA BLOQUEADA', {
+                                phone, action: 'consultar_disponibilidad', reason: 'unchecked_past_time'
+                            }, context.telegramAlert);
+                            return { provider, model, reply: lang === 'pt'
+                                ? 'Para qual dia, serviço e profissional devo verificar os horários disponíveis?'
+                                : '¿Para qué día, servicio y profesional consulto los horarios disponibles?' };
+                        }
                     }
                     if (reply) return { reply: this.formatForWhatsApp(reply), provider, model };
                 } catch (err) {
@@ -1213,6 +1281,11 @@ Customer language hint: ${lang}`;
             return { error: 'Máximo de 1 mutação por turno atingido.' };
         }
         const result = await this.executeTool(name, args, toolContext);
+        if (!result?.success && !result?.pending_confirmation && !result?.partial
+            && result?.reason !== 'needs_review' && !['taken', 'validation_error', 'booking_conflict', 'professional_unavailable'].includes(result?.reason)) {
+            toolContext.failedAction = name;
+            state.mutationsUsed++;
+        }
         if (result?.success === true || result?.partial === true
             || result?.pending_confirmation === true || result?.reason === 'needs_review') {
             state.mutationsUsed++;
@@ -1309,6 +1382,7 @@ Customer language hint: ${lang}`;
                 }
 
                 const result = await this._executeToolWithMutationCap(fnName, args, toolContext, mutationState);
+                if (toolContext.failedAction) return null;
 
                 messages.push({
                     role: 'tool',
@@ -1381,6 +1455,7 @@ Customer language hint: ${lang}`;
             for (const part of fnCalls) {
                 const { name, args } = part.functionCall;
                 const result = await this._executeToolWithMutationCap(name, args || {}, toolContext, mutationState);
+                if (toolContext.failedAction) return null;
 
                 fnResponses.push({
                     functionResponse: {

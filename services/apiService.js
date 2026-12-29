@@ -1,7 +1,7 @@
 const { format, parse, isValid } = require('date-fns');
 if (process.env.NODE_ENV !== 'test') require('dotenv').config();
 const telegramAlert = require('./telegramAlert');
-const { getAsuncionDateTimeParts, formatUrutauPhone } = require('./phoneUtils');
+const { getAsuncionDateTimeParts, formatUrutauPhone, isFutureStart } = require('./phoneUtils');
 const { formatProfessionalName } = require('./professionalName');
 const mutationStore = require('./erpMutationStore');
 const sessionService = require('./sessionService');
@@ -69,49 +69,67 @@ class ApiService {
     }
 
     async _fetchWithTimeout(url, options = {}) {
-        const startedAt = Date.now();
-        const controller = new AbortController();
-        const id = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
-        try {
-            const response = await fetch(url, {
-                ...options,
-                headers: this._getHeaders(options.headers || {}),
-                signal: controller.signal
-            });
-            if (!response.ok) {
-                const text = await response.text();
-                const err = new Error(`Erro HTTP ${response.status}: ${text}`);
-                err.status = response.status;
-                err.body = text;
-                throw err;
-            }
-            return await response.json();
-        } catch (error) {
-            const durationMs = Date.now() - startedAt;
-            if (error.name === 'AbortError') {
-                const timeoutErr = new Error(`Timeout da API após ${this.TIMEOUT_MS}ms`);
+        const { allowNotFound = false, noRetry = false, ...fetchOptions } = options || {};
+        const method = String(fetchOptions.method || 'GET').toUpperCase();
+        const maxAttempts = (!noRetry && method === 'GET') ? 3 : 1;
+
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            const startedAt = Date.now();
+            const controller = new AbortController();
+            const id = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
+            try {
+                const response = await fetch(url, {
+                    ...fetchOptions,
+                    headers: this._getHeaders(fetchOptions.headers || {}),
+                    signal: controller.signal
+                });
+                if (!response.ok) {
+                    const text = await response.text();
+                    const err = new Error(`Erro HTTP ${response.status}: ${text}`);
+                    err.status = response.status;
+                    err.body = text;
+                    throw err;
+                }
+                return await response.json();
+            } catch (error) {
+                const durationMs = Date.now() - startedAt;
+                const isTransient = error.name === 'AbortError'
+                    || [502, 503, 504].includes(error.status)
+                    || !Number.isInteger(error.status);
+                if (attempt < maxAttempts && isTransient) {
+                    const delayMs = process.env.NODE_ENV === 'test' ? 10 : attempt * 1500;
+                    await new Promise((resolve) => setTimeout(resolve, delayMs));
+                    continue;
+                }
+
+                if (allowNotFound && error.status === 404) {
+                    throw error;
+                }
+                if (error.name === 'AbortError') {
+                    const timeoutErr = new Error(`Timeout da API após ${this.TIMEOUT_MS}ms`);
+                    const { traceId } = await errorLogService.record({
+                        category: 'URUTAU_API',
+                        action: url,
+                        durationMs,
+                        message: timeoutErr.message
+                    });
+                    telegramAlert.send('ERRO API URUTAU', `Timeout ao consultar ${url}`, { traceId });
+                    throw timeoutErr;
+                }
                 const { traceId } = await errorLogService.record({
                     category: 'URUTAU_API',
                     action: url,
+                    httpStatus: Number.isInteger(error.status) ? error.status : null,
                     durationMs,
-                    message: timeoutErr.message
+                    message: error.status ? `HTTP ${error.status}: ${String(error.body || '').slice(0, 280)}` : error.message
                 });
-                telegramAlert.send('ERRO API URUTAU', `Timeout ao consultar ${url}`, { traceId });
-                throw timeoutErr;
+                if (error.status >= 500) {
+                    telegramAlert.send('ERRO API URUTAU', `HTTP ${error.status} em ${url}: ${String(error.body || '').slice(0, 250)}`, { traceId });
+                }
+                throw error;
+            } finally {
+                clearTimeout(id);
             }
-            const { traceId } = await errorLogService.record({
-                category: 'URUTAU_API',
-                action: url,
-                httpStatus: Number.isInteger(error.status) ? error.status : null,
-                durationMs,
-                message: error.status ? `HTTP ${error.status}: ${String(error.body || '').slice(0, 280)}` : error.message
-            });
-            if (error.status >= 500) {
-                telegramAlert.send('ERRO API URUTAU', `HTTP ${error.status} em ${url}: ${String(error.body || '').slice(0, 250)}`, { traceId });
-            }
-            throw error;
-        } finally {
-            clearTimeout(id);
         }
     }
 
@@ -194,6 +212,10 @@ class ApiService {
             }
             return [];
         } catch (error) {
+            if (Array.isArray(this._employeesCache.data) && this._employeesCache.data.length > 0) {
+                console.warn('[ApiService] Usando cache anterior de profissionais após falha:', error.message);
+                return this._employeesCache.data;
+            }
             console.error('[ApiService] Erro ao buscar profissionais:', error.message);
             throw new Error('API_ERROR');
         }
@@ -221,6 +243,10 @@ class ApiService {
             }
             return [];
         } catch (error) {
+            if (Array.isArray(this._servicesCache.data) && this._servicesCache.data.length > 0) {
+                console.warn('[ApiService] Usando cache anterior de serviços após falha:', error.message);
+                return this._servicesCache.data;
+            }
             console.error('[ApiService] Erro ao buscar serviços:', error.message);
             return [];
         }
@@ -332,8 +358,7 @@ class ApiService {
         if (!normalized || !safeEmpId || !resolvedServiceId) return [];
 
         const { apiDate } = normalized;
-        const asuncionNow = getAsuncionDateTimeParts();
-        if (apiDate < asuncionNow.dateStr) return [];
+        if (apiDate < getAsuncionDateTimeParts().dateStr) return [];
         try {
             const catalog = await this.listarServicios();
             const { primaryServiceId, totalDurationMinutes } =
@@ -378,6 +403,9 @@ class ApiService {
                     const legacyEnd = ids?.length > 1 ? start + this._servicePlan(ids, catalog).totalDurationMinutes : end;
                     occupiedIntervals.push([start, Math.max(end, legacyEnd)]);
                 }
+                // A consulta e a paginação podem atravessar um minuto ou a meia-noite.
+                const asuncionNow = getAsuncionDateTimeParts();
+                if (apiDate < asuncionNow.dateStr) return [];
                 const isToday = apiDate === asuncionNow.dateStr;
                 const currentAsuncionMinutes = (asuncionNow.hour * 60) + asuncionNow.minute;
 
@@ -461,7 +489,7 @@ class ApiService {
             return result;
         } catch (error) {
             console.error('[ApiService] Resultado da mutação Urutau incerto:', error.message);
-            await mutationStore.finish(key, token, 'review').catch(() => {});
+            await mutationStore.finish(key, token, 'review').catch(() => { });
             return MUTATION_REVIEW;
         }
     }
@@ -644,6 +672,7 @@ class ApiService {
     }
 
     async _postAppointment(appointmentData, { apiDate, phone, horaInicio, employeeId, serviceId }, prefix = PREFIX) {
+        if (!isFutureStart(apiDate, horaInicio)) return { success: false, reason: 'booking_conflict' };
         const startedAt = Date.now();
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), this.TIMEOUT_MS);
@@ -760,7 +789,8 @@ class ApiService {
             });
 
             const jsonData = await this._fetchWithTimeout(
-                `${this._getBaseUrl()}/agenda/reservas?${params}`
+                `${this._getBaseUrl()}/agenda/reservas?${params}`,
+                { allowNotFound: true }
             );
 
             if (jsonData.success === true && Array.isArray(jsonData.data?.citas)) {
@@ -799,6 +829,9 @@ class ApiService {
             if (strict) throw new Error('Resposta de reservas inconclusiva');
             return [];
         } catch (error) {
+            if (error.status === 404) {
+                return [];
+            }
             console.error('[ApiService] Erro ao listar citas:', error.message);
             throw new Error('API_ERROR');
         }
@@ -989,34 +1022,62 @@ class ApiService {
         return false;
     }
 
+    _findAppointmentByIdentifier(citas, rawId) {
+        const rawStr = String(rawId ?? '').trim();
+        if (!rawStr) return null;
+        const numId = this._parsePositiveInt(rawId);
+        const rawDigits = rawStr.replace(/\D/g, '');
+        return (citas || []).find((c) => {
+            if (numId && Number(c.id_agendamento) === numId) return true;
+            if (!c.numero_cita) return false;
+            if (String(c.numero_cita).trim().toUpperCase() === rawStr.toUpperCase()) return true;
+            const codeDigits = String(c.numero_cita).replace(/\D/g, '');
+            return Boolean(rawDigits && codeDigits && codeDigits === rawDigits);
+        }) || null;
+    }
+
     async cancelarCitaPorIdForPhone(phone, citaId, motivo = 'Cancelado pelo cliente via WhatsApp Bot', { operationId } = {}) {
-        const safeId = this._parsePositiveInt(citaId);
-        if (!safeId) return { success: false, reason: 'invalid_id' };
+        const rawStr = String(citaId ?? '').trim();
+        const rawDigits = rawStr.replace(/\D/g, '');
+        if (!/^(?:CITA-\d{4}-)?\d+$/i.test(rawStr) || !rawDigits || Number(rawDigits) <= 0) {
+            return { success: false, reason: 'invalid_id' };
+        }
         if (!this.branchId) await this.init();
         if (!this.branchId) return { success: false, reason: 'unconfigured' };
         const normalizedPhone = formatUrutauPhone(phone);
         if (!normalizedPhone) return { success: false, reason: 'invalid_phone' };
 
-        const key = this._cancellationMutationKey(normalizedPhone, safeId);
-        const existingKey = await mutationStore.getOperationKey('cancel', this._scopedOperation('cancel', operationId));
-        if (existingKey && existingKey !== key) return MUTATION_REVIEW;
-        const reconcile = async ({ fecha, ids = [safeId] }) => {
+        const directId = this._parsePositiveInt(citaId);
+        const buildReconcile = (targetId) => async ({ fecha, ids = [targetId] }) => {
             for (const id of ids) {
                 if (!await this._isAppointmentCancelled(normalizedPhone, id, fecha)) return null;
             }
-            return { success: true, fecha, cita_id: safeId };
+            return { success: true, fecha, cita_id: targetId };
         };
-        const prior = await mutationStore.find(key);
-        if (prior) return this._resolveBlockedMutation(key, prior, reconcile);
+        if (directId) {
+            const directKey = this._cancellationMutationKey(normalizedPhone, directId);
+            const existingDirectKey = await mutationStore.getOperationKey('cancel', this._scopedOperation('cancel', operationId));
+            if (existingDirectKey && existingDirectKey !== directKey) return MUTATION_REVIEW;
+            const directPrior = await mutationStore.find(directKey);
+            if (directPrior) return this._resolveBlockedMutation(directKey, directPrior, buildReconcile(directId));
+        }
 
         const minhasCitas = await this.listarMinhasCitas(normalizedPhone);
-        const owned = minhasCitas.find((c) => Number(c.id_agendamento) === safeId);
+        const owned = this._findAppointmentByIdentifier(minhasCitas, citaId);
         if (!owned) {
             return { success: false, reason: 'forbidden_or_not_found' };
         }
         if (owned.cancelable === false) {
             return { success: false, reason: 'not_cancelable' };
         }
+
+        const safeId = Number(owned.id_agendamento);
+        const key = this._cancellationMutationKey(normalizedPhone, safeId);
+        const existingKey = await mutationStore.getOperationKey('cancel', this._scopedOperation('cancel', operationId));
+        if (existingKey && existingKey !== key) return MUTATION_REVIEW;
+        const reconcile = buildReconcile(safeId);
+        const prior = await mutationStore.find(key);
+        if (prior) return this._resolveBlockedMutation(key, prior, reconcile);
 
         const ids = owned.cita_ids || [safeId];
         return this._executeMutation({
@@ -1029,6 +1090,12 @@ class ApiService {
                 for (const id of [...ids].reverse()) {
                     const result = await this._cancelAppointment(id, motivo);
                     if (!result.success) return id === ids.at(-1) ? result : MUTATION_REVIEW;
+                }
+                // Um DELETE aceito não basta se ainda houver partes ativas no Urutau.
+                const active = await this.listarMinhasCitas(normalizedPhone, { strict: true });
+                const cancelledIds = new Set(ids.map(Number));
+                if (active.some((c) => (c.cita_ids || [c.id_agendamento]).some((id) => cancelledIds.has(Number(id))))) {
+                    return { ...MUTATION_REVIEW, message: 'Urutau aceitou o cancelamento, mas a reserva ainda consta ativa.' };
                 }
                 return { success: true, fecha: owned.data, cita_id: safeId };
             },
@@ -1173,7 +1240,7 @@ class ApiService {
             });
         } catch (error) {
             console.error('[ApiService] Resultado do reagendamento Urutau incerto:', error.message);
-            if (token) await mutationStore.finish(key, token, 'review', knownPartial).catch(() => {});
+            if (token) await mutationStore.finish(key, token, 'review', knownPartial).catch(() => { });
             return MUTATION_REVIEW;
         }
     }
