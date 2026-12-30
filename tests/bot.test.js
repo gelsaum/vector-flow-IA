@@ -3652,4 +3652,132 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.equal(preserved.step, 'AWAITING_BOOKING_CONFIRMATION');
         assert.equal(preserved.data.pendingBooking.hora_inicio, '13:15');
     });
+
+    it('aceita HH:mm e HH:mm:ss no fuso America/Asuncion em _toAsuncionEpochMs e scheduleReminder', async (t) => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2026-12-30T12:00:00Z') }); // 09:00 Asuncion
+        const reminders = new reminderService.constructor();
+        t.after(() => reminders.stop());
+
+        const expectedMs = Date.parse('2026-12-30T13:00:00Z'); // 10:00 Asuncion (-03:00)
+        assert.equal(reminders._toAsuncionEpochMs('2026-12-30', '10:00'), expectedMs);
+        assert.equal(reminders._toAsuncionEpochMs('2026-12-30', '10:00:00'), expectedMs);
+        assert.equal(reminders._toAsuncionEpochMs('2026-12-30T00:00:00Z', '10:00'), expectedMs);
+
+        const scheduled = await reminders.scheduleReminder(901, '0981123456', '2026-12-30', '10:00', 'Vitor');
+        assert.equal(scheduled, true);
+        assert.ok(reminders.activeTimers.has('901'));
+        const rows = await sessionService.getReminders();
+        const row = rows.find((r) => r.id_agendamento === '901');
+        assert.ok(row);
+        assert.equal(row.phone, '595981123456');
+        assert.equal(row.hora_inicio, '10:00');
+        assert.equal(row.target_time, expectedMs - 20 * 60 * 1000);
+        await sessionService.deleteReminder('901');
+    });
+
+    it('normaliza telefone local paraguaio e recupera lembrete na janela tardia sem duplicar no sync seguinte', async (t) => {
+        const now = Date.parse('2026-12-30T12:45:00Z'); // 09:45 Asuncion (15 min antes de 10:00)
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+        const reminders = new reminderService.constructor();
+        t.after(() => reminders.stop());
+
+        let markSent;
+        const sentPromise = new Promise((resolve) => { markSent = resolve; });
+        const sent = [];
+        t.mock.method(apiService, 'getReporteDiario', async () => [{
+            cita_id: 902,
+            estado: 'confirmada',
+            fecha: '2026-12-30',
+            hora_inicio: '10:00',
+            cliente: { telefono: '0981555666' },
+            profesional: { nombre: 'Vitor Gonzalves' }
+        }]);
+        t.mock.method(whatsappService, 'sendText', async (to, text) => {
+            sent.push({ to, text });
+            markSent();
+            return { sent: true };
+        });
+
+        await reminders.syncAppointments();
+        assert.ok(reminders.activeTimers.has('902'));
+
+        // Disparo imediato da janela tardia (<20 min)
+        t.mock.timers.tick(0);
+        await sentPromise;
+        // Aguarda markReminderSent concluir no SQLite
+        for (let i = 0; i < 50; i++) {
+            const rows = await sessionService.getReminders({ includeSent: true });
+            if (rows.find((r) => r.id_agendamento === '902')?.sent_at != null) break;
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].to, '595981555666');
+        assert.match(sent[0].text, /15 minutos/);
+        assert.ok(reminders.sentReminders.has('902'));
+
+        // Um segundo sync não deve reenviar nem reagendar o lembrete já enviado
+        await reminders.syncAppointments();
+        assert.equal(reminders.activeTimers.has('902'), false);
+        assert.equal(sent.length, 1);
+
+        // Um novo instance restaurando do SQLite deve reconhecer sent_at e não duplicar
+        const restored = new reminderService.constructor();
+        t.after(() => restored.stop());
+        await restored.init();
+        assert.ok(restored.sentReminders.has('902'));
+        assert.equal(restored.activeTimers.has('902'), false);
+        await sessionService.deleteReminder('902');
+    });
+
+    it('alerta e reagenda 1 nova tentativa quando getReporteDiario falha no triggerReminder', async (t) => {
+        const now = Date.parse('2026-12-30T12:40:00Z'); // 09:40 Asuncion (20 min antes de 10:00)
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+        const reminders = new reminderService.constructor();
+        t.after(() => reminders.stop());
+
+        const alerts = t.mock.method(telegramAlert, 'send', async () => true);
+        let calls = 0;
+        t.mock.method(apiService, 'getReporteDiario', async (_fecha, opts) => {
+            assert.equal(opts?.requireVerified, true);
+            calls++;
+            if (calls === 1) throw new Error('Timeout da API');
+            return [{
+                cita_id: 903,
+                estado: 'confirmada',
+                fecha: '2026-12-30',
+                hora_inicio: '10:00:00',
+                profesional: { nombre: 'Vitor' }
+            }];
+        });
+        let markSent;
+        const sentPromise = new Promise((resolve) => { markSent = resolve; });
+        const sent = [];
+        t.mock.method(whatsappService, 'sendText', async (to, text) => {
+            sent.push({ to, text });
+            markSent();
+            return { sent: true };
+        });
+
+        await sessionService.addReminder('903', '595981777888', now, '10:00', 'Vitor', '2026-12-30');
+        await reminders.triggerReminder('903', '595981777888', '10:00', 'Vitor');
+
+        assert.equal(calls, 1);
+        assert.equal(alerts.mock.callCount(), 1);
+        assert.match(alerts.mock.calls[0].arguments[1], /verificar_lembrete[\s\S]*cita_id=903/);
+        assert.equal(sent.length, 0);
+        assert.ok(reminders.activeTimers.has('903'));
+        assert.ok((await sessionService.getReminders()).some((r) => r.id_agendamento === '903'));
+
+        t.mock.timers.tick(60 * 1000);
+        await sentPromise;
+        for (let i = 0; i < 50; i++) {
+            const rows = await sessionService.getReminders({ includeSent: true });
+            if (rows.find((r) => r.id_agendamento === '903')?.sent_at != null) break;
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        assert.equal(sent.length, 1);
+        assert.equal(calls, 2);
+        assert.equal(sent[0].to, '595981777888');
+        await sessionService.deleteReminder('903');
+    });
 });

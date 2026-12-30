@@ -54,6 +54,7 @@ async function shutdown(signal) {
         console.info(`[VectorFlow] Encerrando após ${signal}.`);
         await startup;
         await webService.close();
+        reminderService.stop();
         await waitlistService.stop();
         await inbox.close();
         await sessionService.close();

@@ -26,16 +26,24 @@ function parseRequest(text) {
 }
 
 function periodChoice(text) {
-    const value = normalize(text).replace(/[.!?]+$/, '');
-    if (/^(?:(?:pela|de|por la|a la) )?(?:manha|manana)$/.test(value)) return 'morning';
-    if (/^(?:(?:pela|de|a|por la|a la) )?tarde$/.test(value)) return 'afternoon';
+    const value = normalize(text);
+    const hasMorning = /\b(?:manha|manana)\b/.test(value);
+    const hasAfternoon = /\btarde\b/.test(value);
+    if (hasMorning && !hasAfternoon) return 'morning';
+    if (hasAfternoon && !hasMorning) return 'afternoon';
     return null;
 }
 
 function formatPeriodSummary(slots, lang, selected = null) {
     const pt = lang === 'pt';
-    const morning = slots.filter((s) => s < '12:00');
-    const afternoon = slots.filter((s) => s >= '12:00');
+    const safeSlots = Array.isArray(slots) ? slots : [];
+    const morning = safeSlots.filter((s) => s < '12:00');
+    const afternoon = safeSlots.filter((s) => s >= '12:00');
+    if (!safeSlots.length) {
+        return pt
+            ? 'Não há mais vagas nesse dia. Quer consultar outro dia?'
+            : 'Ya no hay turnos ese día. ¿Consultamos otro día?';
+    }
     if (!selected && morning.length && afternoon.length) {
         return pt
             ? `Você prefere de *manhã* ou à *tarde*? Tenho estas sugestões\n\n• Manhã às *${morning[0]}*\n• Tarde às *${afternoon[0]}*\n\nSe preferir, pode indicar outro horário.`
@@ -48,6 +56,11 @@ function formatPeriodSummary(slots, lang, selected = null) {
         const other = (am ? afternoon : morning)[0];
         if (!other) return pt ? 'Não há mais vagas nesse dia. Quer consultar outro dia?' : 'Ya no hay turnos ese día. ¿Consultamos otro día?';
         return pt ? `Não há vagas ${period}. Pode ser às *${other}*?` : `No hay turnos ${period}. ¿Te sirve a las *${other}*?`;
+    }
+    if (times.length === 1) {
+        return pt
+            ? `Tenho horário às *${times[0]}*. Esse horário serve para você?`
+            : `Tengo turno a las *${times[0]}*. ¿Te sirve ese horario?`;
     }
     const ranges = [];
     for (const time of times) {
@@ -95,12 +108,42 @@ function exactTime(text) {
 const minutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
 
 function suggestions(slots, requested) {
-    const choices = slots.filter((time, i) => time === requested || minutes(time) % 5 === 0
-        || !i || i === slots.length - 1 || minutes(time) - minutes(slots[i - 1]) > 1
-        || minutes(slots[i + 1]) - minutes(time) > 1);
-    if (!requested) return choices;
-    const distance = (time) => Math.abs(minutes(time) - minutes(requested));
-    return choices.sort((a, b) => distance(a) - distance(b)).slice(0, 6).sort();
+    if (!Array.isArray(slots) || !slots.length) return [];
+    if (!requested) {
+        return slots.filter((time, i) => minutes(time) % 5 === 0
+            || !i || i === slots.length - 1 || minutes(time) - minutes(slots[i - 1]) > 1
+            || minutes(slots[i + 1]) - minutes(time) > 1);
+    }
+    if (slots.includes(requested)) return [requested];
+    const isMorning = requested < '12:00';
+    const samePeriod = slots.filter((time) => (time < '12:00') === isMorning);
+    const pool = samePeriod.length ? samePeriod : slots;
+    const reqMin = minutes(requested);
+    let before = null;
+    let after = null;
+    for (const slot of pool) {
+        const slotMin = minutes(slot);
+        if (slotMin < reqMin && (!before || slotMin > minutes(before))) before = slot;
+        if (slotMin > reqMin && (!after || slotMin < minutes(after))) after = slot;
+    }
+    return [before, after].filter(Boolean);
+}
+
+function crossesGap(reply, freeSlots) {
+    const clean = normalize(String(reply || '').replace(/[*_]/g, ''));
+    if (!clean) return false;
+    const freeSet = new Set((freeSlots || []).map((slot) => minutes(slot)));
+    const rangeRegex = /\b([01]?\d|2[0-3])[:h.]([0-5]\d)\s*(?:as|a|al|ate|hasta(?:\s+las)?|-|–)\s*(?:las\s+|as\s+)?([01]?\d|2[0-3])[:h.]([0-5]\d)\b/g;
+    for (const match of clean.matchAll(rangeRegex)) {
+        const start = Number(match[1]) * 60 + Number(match[2]);
+        const end = Number(match[3]) * 60 + Number(match[4]);
+        if (start < end) {
+            for (let t = start; t <= end; t++) {
+                if (!freeSet.has(t)) return true;
+            }
+        }
+    }
+    return false;
 }
 
 function unavailableTime(lang, fecha, time, slots) {
@@ -110,7 +153,7 @@ function unavailableTime(lang, fecha, time, slots) {
         : `El horario de las ${time} no está disponible para el ${fecha}. ${alternatives ? '¿Te sirve alguno de estos horarios?\n' + alternatives : '¿Consultamos otro día?'}`;
 }
 
-async function replyForTime(query, time, name, { api, ai, lang, phone, sessionService, onAvailability }) {
+async function replyForTime(query, time, name, { api, ai, lang, phone, sessionService, onAvailability, telegramAlert }) {
     const isPt = lang === 'pt';
     try {
         const { fecha, profesional_id, servicio_id, servicios_ids } = query;
@@ -127,7 +170,7 @@ async function replyForTime(query, time, name, { api, ai, lang, phone, sessionSe
                 : `Las ${time} están disponibles el ${fecha}. ¿Cuál es tu nombre completo?`;
         }
         const result = await ai.executeTool('crear_reserva', { ...query, hora_inicio: time, cliente_nome: name }, {
-            phone, lang, apiService: api, sessionService, requireBookingConfirmation: true
+            phone, lang, apiService: api, sessionService, telegramAlert, requireBookingConfirmation: true
         });
         if (result.alternatives) {
             onAvailability(query);
@@ -194,5 +237,5 @@ async function reply(request, { api, lang, loadServices, loadProfessionals, onAv
     }
 }
 
-module.exports = { parseRequest, reply, matchingDate, exactTime, suggestions, replyForTime, unavailableTime,
+module.exports = { parseRequest, reply, matchingDate, exactTime, suggestions, crossesGap, replyForTime, unavailableTime,
     periodChoice, formatPeriodSummary, replyForPeriod };

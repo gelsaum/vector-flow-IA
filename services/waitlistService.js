@@ -1,6 +1,8 @@
 const apiService = require('./apiService');
 const sessionService = require('./sessionService');
 const whatsappService = require('./whatsappService');
+const defaultTelegramAlert = require('./telegramAlert');
+const { reportFailure } = require('./operationAlert');
 const msgs = require('../constants/messages');
 
 const POLL_MS = 5 * 60 * 1000;
@@ -54,7 +56,7 @@ class WaitlistService {
         await this.activeScan;
     }
 
-    async check({ date = null, api = apiService, sessions = sessionService, whatsapp = whatsappService } = {}) {
+    async check({ date = null, api = apiService, sessions = sessionService, whatsapp = whatsappService, telegramAlert = defaultTelegramAlert } = {}) {
         let sentCount = 0;
         try {
             const entries = await sessions.getPendingWaitlist(date);
@@ -75,8 +77,15 @@ class WaitlistService {
                         entry.desired_date, match.time, match.professional.name, match.service.nombre
                     );
                     const sent = await whatsapp.sendText(entry.phone, reply);
-                    if (!sent) {
+                    if (!sent || sent.sent === false || sent.success === false) {
                         console.warn(`[WaitlistService] Entrega incerta para inscrição #${entry.id}.`);
+                        await reportFailure('ERRO NA LISTA DE ESPERA', {
+                            phone: entry.phone,
+                            action: 'avisar_vaga',
+                            reason: 'delivery_uncertain',
+                            detail: 'Falha ao confirmar envio da vaga na lista de espera.',
+                            summary: `waitlist_id=${entry.id} data=${entry.desired_date}`
+                        }, telegramAlert);
                         continue;
                     }
                     await sessions.markWaitlistNotified(entry.id);

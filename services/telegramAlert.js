@@ -1,4 +1,5 @@
 const { getBusinessConfig } = require('./businessConfig');
+const { redactSecrets } = require('./errorLogService');
 
 function escapeHtml(text) {
     return String(text || '')
@@ -8,12 +9,15 @@ function escapeHtml(text) {
 }
 
 function redactTelegramSecret(text) {
-    return String(text || '').replace(/bot[^\s/]+/gi, 'bot[REDACTED]');
+    return redactSecrets(text)
+        .replace(/((?:X-Tenant-Key|X-API-Key|apikey)\s*[:=]\s*)([^\s,;'"}\]]+)/gi, '$1[REDACTED]')
+        .replace(/bot[^\s/]+/gi, 'bot[REDACTED]');
 }
 
 class TelegramAlert {
     constructor() {
         this.lastAlert = new Map();
+        this.inFlight = new Set();
         this.COOLDOWN_MS = 5 * 60 * 1000;
     }
 
@@ -31,6 +35,9 @@ class TelegramAlert {
         const now = Date.now();
         const cooldownKey = options.cooldownKey || tipo;
         const cooldownMs = Number.isFinite(options.cooldownMs) ? options.cooldownMs : this.COOLDOWN_MS;
+        if (this.inFlight.has(cooldownKey)) {
+            return false;
+        }
         const lastSent = this.lastAlert.get(cooldownKey);
         if (cooldownMs > 0 && lastSent && (now - lastSent) < cooldownMs) {
             return false;
@@ -39,12 +46,14 @@ class TelegramAlert {
         const hora = new Date().toLocaleString('pt-BR', { timeZone: 'America/Asuncion' });
         const { name } = getBusinessConfig();
         const traceLine = options.traceId ? `<b>Trace ID:</b> ${escapeHtml(options.traceId)}\n` : '';
+        const safeMessage = redactTelegramSecret(String(mensagem || '').slice(0, 1500));
         const texto = `🚨 <b>ALERTA — ${escapeHtml(name)} Bot</b>\n\n` +
             `<b>Tipo:</b> ${escapeHtml(tipo)}\n` +
             `<b>Hora:</b> ${escapeHtml(hora)}\n` +
             `${traceLine}\n` +
-            `${escapeHtml(String(mensagem || '').slice(0, 1500))}`;
+            `${escapeHtml(safeMessage)}`;
 
+        this.inFlight.add(cooldownKey);
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 5000);
         try {
@@ -60,10 +69,15 @@ class TelegramAlert {
             });
 
             if (response.ok) {
-                if (cooldownMs > 0) {
-                    this.lastAlert.set(cooldownKey, now);
+                const body = await response.json().catch(() => null);
+                if (body?.ok === true) {
+                    if (cooldownMs > 0) {
+                        this.lastAlert.set(cooldownKey, Date.now());
+                    }
+                    return true;
                 }
-                return true;
+                console.error('[TelegramAlert] Resposta com ok=false:', redactTelegramSecret(JSON.stringify(body || {})).slice(0, 200));
+                return false;
             }
             const errBody = await response.text().catch(() => '');
             console.error(`[TelegramAlert] HTTP ${response.status}:`, redactTelegramSecret(errBody).slice(0, 200));
@@ -73,6 +87,7 @@ class TelegramAlert {
             return false;
         } finally {
             clearTimeout(timer);
+            this.inFlight.delete(cooldownKey);
         }
     }
 }

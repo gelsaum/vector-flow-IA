@@ -40,7 +40,8 @@ class SessionService {
                         target_time INTEGER,
                         hora_inicio TEXT,
                         profesional_nombre TEXT,
-                        data TEXT
+                        data TEXT,
+                        sent_at INTEGER
                     );
 
                     CREATE TABLE IF NOT EXISTS Customers (
@@ -140,6 +141,10 @@ class SessionService {
                 if (!bookingColumns.some(({ name }) => name === 'appointment_at')) {
                     await this.db.exec('ALTER TABLE CustomerBookingChoices ADD COLUMN appointment_at TEXT');
                 }
+                const reminderColumns = await this.db.all('PRAGMA table_info(Reminders)');
+                if (!reminderColumns.some(({ name }) => name === 'sent_at')) {
+                    await this.db.exec('ALTER TABLE Reminders ADD COLUMN sent_at INTEGER');
+                }
                 console.info('[SessionService] Base de dados SQLite conectada e tabelas criadas.');
 
                 // Limpeza inicial + periódica a cada 6 horas
@@ -180,12 +185,14 @@ class SessionService {
         const logsCutoff = now - 90 * 24 * 60 * 60 * 1000;
         const errorLogsCutoff = now - 30 * 24 * 60 * 60 * 1000;
         const waitlistCutoff = now - 7 * 24 * 60 * 60 * 1000;
+        const reminderSentCutoff = now - 48 * 60 * 60 * 1000;
         try {
             const result = await this.db.run('DELETE FROM UserSessions WHERE lastActivity < ?', sessionCutoff);
             await this.db.run('DELETE FROM ConversationHistory WHERE created_at < ?', historyCutoff);
             await this.db.run('DELETE FROM SecurityLogs WHERE created_at < ?', logsCutoff);
             await this.db.run('DELETE FROM ErrorLogs WHERE created_at < ?', errorLogsCutoff);
             await this.db.run('DELETE FROM Waitlist WHERE created_at < ? OR notified = 1', waitlistCutoff);
+            await this.db.run('DELETE FROM Reminders WHERE sent_at IS NOT NULL AND sent_at < ?', reminderSentCutoff);
             if (result.changes > 0) {
                 console.info(`[SessionService] 🧹 Limpeza: ${result.changes} sessão(ões) antiga(s) removida(s).`);
             }
@@ -289,21 +296,53 @@ class SessionService {
         if (!this.db) await this.init();
         try {
             await this.db.run(
-                'INSERT OR REPLACE INTO Reminders (id_agendamento, phone, target_time, hora_inicio, profesional_nombre, data) VALUES (?, ?, ?, ?, ?, ?)',
+                'INSERT OR REPLACE INTO Reminders (id_agendamento, phone, target_time, hora_inicio, profesional_nombre, data, sent_at) VALUES (?, ?, ?, ?, ?, ?, NULL)',
                 [String(id_agendamento), phone, target_time, hora_inicio, profesional_nombre, dataStr]
             );
+            return true;
         } catch (error) {
             console.error('[SessionService Error] Falha ao salvar reminder:', error);
+            return false;
         }
     }
 
-    async getReminders() {
+    async getReminders({ includeSent = false } = {}) {
         if (!this.db) await this.init();
         try {
-            return await this.db.all('SELECT * FROM Reminders');
+            const sql = includeSent ? 'SELECT * FROM Reminders' : 'SELECT * FROM Reminders WHERE sent_at IS NULL';
+            return await this.db.all(sql);
         } catch (error) {
             console.error('[SessionService Error] Falha ao listar reminders:', error);
             return [];
+        }
+    }
+
+    async markReminderSent(id_agendamento, fallback = null) {
+        if (!this.db) await this.init();
+        const now = Date.now();
+        try {
+            const res = await this.db.run(
+                'UPDATE Reminders SET sent_at = ? WHERE id_agendamento = ?',
+                [now, String(id_agendamento)]
+            );
+            if (res.changes === 0 && fallback) {
+                await this.db.run(
+                    'INSERT OR REPLACE INTO Reminders (id_agendamento, phone, target_time, hora_inicio, profesional_nombre, data, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                    [
+                        String(id_agendamento),
+                        fallback.phone || '',
+                        fallback.target_time || now,
+                        fallback.hora_inicio || '',
+                        fallback.profesional_nombre || '',
+                        fallback.data || '',
+                        now
+                    ]
+                );
+            }
+            return true;
+        } catch (error) {
+            console.error('[SessionService Error] Falha ao marcar reminder como enviado:', error);
+            return false;
         }
     }
 

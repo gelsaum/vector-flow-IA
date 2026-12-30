@@ -61,7 +61,6 @@ class DebounceService {
             bucket.resolvers.push({ resolve, reject });
             if (!manualFlush) {
                 bucket.timer = setTimeout(() => this.flush(phone), this.getDelayMs());
-                bucket.timer.unref();
             }
         });
     }

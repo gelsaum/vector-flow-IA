@@ -90,10 +90,34 @@ function formatUrutauPhone(phone) {
     return `+${normalized}`;
 }
 
+function isFutureStart(dateStr, timeStr, nowParts = getAsuncionDateTimeParts()) {
+    const cleanDate = String(dateStr || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return false;
+    const match = String(timeStr || '').trim().match(/^([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d(?:\.\d+)?)?$/);
+    if (!match) return false;
+    if (cleanDate > nowParts.dateStr) return true;
+    if (cleanDate < nowParts.dateStr) return false;
+    const targetMinutes = Number(match[1]) * 60 + Number(match[2]);
+    const nowMinutes = Number(nowParts.hour) * 60 + Number(nowParts.minute);
+    return targetMinutes > nowMinutes;
+}
+
+function normalizeReminderPhone(rawValue) {
+    const normalized = normalizePhoneString(rawValue);
+    if (!normalized || normalized.startsWith('lid:')) return normalized;
+    const localZero = normalized.match(/^0(9\d{8})$/);
+    if (localZero) return `595${localZero[1]}`;
+    const localNine = normalized.match(/^(9\d{8})$/);
+    if (localNine) return `595${localNine[1]}`;
+    return normalized;
+}
+
 module.exports = {
     getAsuncionDateTimeParts,
     normalizePhoneString,
+    normalizeReminderPhone,
     getCanonicalPhone,
     formatWhatsAppJid,
-    formatUrutauPhone
+    formatUrutauPhone,
+    isFutureStart
 };
