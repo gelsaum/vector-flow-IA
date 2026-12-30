@@ -295,7 +295,11 @@ class MediaService {
         const { name, niche } = getBusinessConfig();
         const safeCaption = String(caption || '').replace(/[\r\n\t]+/g, ' ').slice(0, 300).trim();
         const servicesList = (availableServices || [])
-            .map((s) => `${s.id}: ${s.nombre} (${s.duracion || 30}min, precio: ${s.precio ?? 'N/A'})`)
+            .map((s) => {
+                const dur = Number(s.duracion);
+                const durText = Number.isFinite(dur) && dur > 0 ? ` (${dur}min)` : '';
+                return `${s.id}: ${s.nombre}${durText}`;
+            })
             .join('\n');
 
         const instructions = `You are analyzing an image sent via WhatsApp to ${name} (${niche}).

@@ -221,8 +221,9 @@ class ApiService {
         }
     }
 
-    async listarServicios(empresaId = 1, forceRefresh = false) {
-        if (!forceRefresh && this._servicesCache.data && Date.now() < this._servicesCache.expiresAt) {
+    async listarServicios(empresaId = 1, forceRefresh = false, { strict = false } = {}) {
+        const bypassCache = Boolean(forceRefresh || strict);
+        if (!bypassCache && this._servicesCache.data && Date.now() < this._servicesCache.expiresAt) {
             return this._servicesCache.data;
         }
         if (!this.branchId) await this.init();
@@ -231,18 +232,24 @@ class ApiService {
             const jsonData = await this._fetchWithTimeout(
                 `${this._getBaseUrl()}/servicios?empresa_id=${safeEmpresaId}`
             );
-            if (jsonData.success && jsonData.data && jsonData.data.servicios) {
-                const list = jsonData.data.servicios.map((s) => ({
-                    id: s.id,
-                    nombre: s.nombre,
-                    duracion: s.duracion_minutos,
-                    precio: s.precio
-                }));
+            if (jsonData?.success && Array.isArray(jsonData.data?.servicios)) {
+                const list = jsonData.data.servicios
+                    .filter((s) => s && s.activo !== false)
+                    .map((s) => ({
+                        id: s.id,
+                        nombre: s.nombre,
+                        duracion: s.duracion_minutos
+                    }));
                 this._servicesCache = { data: list, expiresAt: Date.now() + CACHE_TTL_MS };
                 return list;
             }
+            if (strict) throw new Error('API_ERROR');
             return [];
         } catch (error) {
+            if (strict) {
+                console.error('[ApiService] Erro ao buscar serviços em tempo real:', error.message);
+                throw new Error('API_ERROR');
+            }
             if (Array.isArray(this._servicesCache.data) && this._servicesCache.data.length > 0) {
                 console.warn('[ApiService] Usando cache anterior de serviços após falha:', error.message);
                 return this._servicesCache.data;

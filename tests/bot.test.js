@@ -2723,6 +2723,7 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
     });
 
     it('recovers past bookings and the registered name from Urutau for a returning contact', async (t) => {
+        t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-30T10:00:00-03:00') });
         const phone = '595981000135';
         const client = new apiService.constructor();
         client.branchId = 1;
@@ -3779,5 +3780,176 @@ describe('Studio Ferreira Multimodal AI Bot & Urutau ERP Integration', () => {
         assert.equal(calls, 2);
         assert.equal(sent[0].to, '595981777888');
         await sessionService.deleteReminder('903');
+    });
+
+    it('listarServicios em modo strict ignora cache de 30 min, filtra inativos, omite precio e falha sem cache obsoleto', async (t) => {
+        const origBranchId = apiService.branchId;
+        const origCache = apiService._servicesCache;
+        apiService.branchId = 1;
+        apiService._servicesCache = {
+            data: [{ id: 99, nombre: 'Cache Antigo', duracion: 30 }],
+            expiresAt: Date.now() + 30 * 60 * 1000
+        };
+        t.after(() => {
+            apiService.branchId = origBranchId;
+            apiService._servicesCache = origCache;
+        });
+
+        let fetchCalls = 0;
+        let shouldFail = false;
+        t.mock.method(global, 'fetch', async () => {
+            fetchCalls++;
+            if (shouldFail) return new Response('Bad Gateway', { status: 502 });
+            return Response.json({
+                success: true,
+                data: {
+                    servicios: [
+                        { id: 1, nombre: 'Corte de Pelo', duracion_minutos: 25, precio: 80000, activo: true },
+                        { id: 2, nombre: 'Barba', duracion_minutos: 15, precio: 50000 },
+                        { id: 3, nombre: 'Inativo', duracion_minutos: 20, precio: 10000, activo: false }
+                    ]
+                }
+            });
+        });
+
+        const fresh = await apiService.listarServicios(1, true, { strict: true });
+        assert.equal(fetchCalls, 1);
+        assert.deepEqual(fresh, [
+            { id: 1, nombre: 'Corte de Pelo', duracion: 25 },
+            { id: 2, nombre: 'Barba', duracion: 15 }
+        ]);
+        assert.equal('precio' in fresh[0], false);
+
+        shouldFail = true;
+        await assert.rejects(apiService.listarServicios(1, true, { strict: true }), /API_ERROR/);
+    });
+
+    it('directReplyService consulta serviços ao vivo com quantidade/duração (sem preço ou 30 min inventado) e encaminha preços ao responsável', async () => {
+        const calls = [];
+        const loadServices = async (opts) => {
+            calls.push(opts);
+            return [
+                { id: 1, nombre: 'Corte de Pelo', duracion: 25 },
+                { id: 2, nombre: 'Cejas', duracion: null }
+            ];
+        };
+        const servicesReply = await directReplyService.reply(
+            directReplyService.parseRequest('Quantos serviços vocês têm?'),
+            { lang: 'pt', loadServices }
+        );
+        assert.deepEqual(calls, [{ forceRefresh: true, strict: true }]);
+        assert.match(servicesReply, /\*Serviços disponíveis \(2\)\*/);
+        assert.match(servicesReply, /• Corte de Cabelo \(25 min\)/);
+        assert.match(servicesReply, /• Sobrancelhas$/m);
+        assert.doesNotMatch(servicesReply, /30 min|preço|precio|Gs\.|R\$/i);
+
+        assert.deepEqual(directReplyService.parseRequest('Quanto custa o corte?'), { kind: 'prices' });
+        assert.deepEqual(directReplyService.parseRequest('¿Cuál es el precio de la barba?'), { kind: 'prices' });
+        assert.equal(directReplyService.parseRequest('Quanto custa agendar amanhã às 10:00?'), null);
+
+        const pricePt = await directReplyService.reply({ kind: 'prices' }, { lang: 'pt', loadServices });
+        const priceEs = await directReplyService.reply({ kind: 'prices' }, { lang: 'es', loadServices });
+        assert.match(pricePt, /responsável/i);
+        assert.match(priceEs, /encargado/i);
+        assert.equal(calls.length, 1);
+    });
+
+    it('aiService omite preços e 30min inventado no prompt/tool, consulta ao vivo e bloqueia valores inventados pela IA', async (t) => {
+        const prompt = aiService._buildSystemPrompt({
+            lang: 'pt',
+            catalog: {
+                services: [
+                    { id: 1, nombre: 'Corte de Pelo', duracion: 25, precio: 80000 },
+                    { id: 2, nombre: 'Cejas' }
+                ],
+                professionals: [{ id: 7, name: 'Vitor' }]
+            }
+        });
+        assert.match(prompt, /Total de serviços ativos no Urutau: 2/);
+        assert.match(prompt, /\[id=1\] Corte de Cabelo \(25 min\)/);
+        assert.match(prompt, /\[id=2\] Sobrancelhas(?![^|\n]*min)/);
+        assert.doesNotMatch(prompt, /80000|preço:|30min|30 min/i);
+        assert.match(prompt, /SEM PREÇOS\/VALORES/);
+
+        let capturedCall = null;
+        const toolRes = await aiService.executeTool('listar_servicios', {}, {
+            lang: 'pt',
+            apiService: {
+                listarServicios: async (...args) => {
+                    capturedCall = args;
+                    return [
+                        { id: 1, nombre: 'Corte de Pelo', duracion: 25, precio: 80000 },
+                        { id: 2, nombre: 'Cejas', duracion: 0, precio: 0 }
+                    ];
+                }
+            }
+        });
+        assert.deepEqual(capturedCall, [1, true, { strict: true }]);
+        assert.deepEqual(toolRes, {
+            total: 2,
+            services: [
+                { id: 1, nombre: 'Corte de Cabelo', duracion_minutos: 25 },
+                { id: 2, nombre: 'Sobrancelhas' }
+            ],
+            prices_available: false
+        });
+
+        const assistant = new aiService.constructor();
+        const alerts = t.mock.fn(async () => true);
+        t.mock.method(assistant, '_resolveProviderChain', () => ['gemini']);
+        t.mock.method(assistant, '_getModelsForProvider', () => ['test']);
+        const replies = ['O corte custa Gs. 80.000.', 'O corte sai por R$ 50.'];
+        t.mock.method(assistant, '_runGeminiLoop', async () => replies.shift());
+
+        for (let i = 0; i < 2; i++) {
+            const blocked = await assistant.processTurn({
+                phone: '595981000301',
+                text: 'Qual o valor?',
+                lang: 'pt',
+                context: { sessionService, telegramAlert: { send: alerts } }
+            });
+            assert.match(blocked.reply, /responsável/i);
+            assert.doesNotMatch(blocked.reply, /80\.000|R\$ 50/);
+        }
+        assert.equal(alerts.mock.callCount(), 2);
+        assert.match(alerts.mock.calls[0].arguments[1], /unverified_price/);
+    });
+
+    it('flowController busca serviços ao vivo em perguntas de duração/serviços e retorna API_ERROR quando Urutau falha', async () => {
+        const phone = '595981000302';
+        await sessionService.upsertCustomer(phone, { preferred_lang: 'pt' });
+        const serviceCalls = [];
+        let failLive = false;
+        let aiCalls = 0;
+        const deps = {
+            sessionService,
+            whatsapp: { sendText: async () => ({ sent: true }) },
+            apiService: {
+                listarServicios: async (...args) => {
+                    serviceCalls.push(args);
+                    if (failLive) throw new Error('API_ERROR');
+                    return [{ id: 1, nombre: 'Corte de Pelo', duracion: 25 }];
+                },
+                listarProfissionaisDisponiveis: async () => [{ id: 1, name: 'Vitor' }]
+            },
+            aiService: { processTurn: async () => { aiCalls++; return { reply: 'Duração: 25 min.', provider: 'test' }; } }
+        };
+
+        const ok = await flowController.handleMessage(
+            { from: `${phone}@s.whatsapp.net`, body: 'Quanto tempo leva para fazer corte e qual a duração dos serviços?' },
+            deps
+        );
+        assert.equal(ok.status, 'replied');
+        assert.deepEqual(serviceCalls[0], [1, true, { strict: true }]);
+        assert.equal(aiCalls, 1);
+
+        failLive = true;
+        const failed = await flowController.handleMessage(
+            { from: `${phone}@s.whatsapp.net`, body: 'Quanto tempo leva para fazer corte e qual a duração dos serviços?' },
+            deps
+        );
+        assert.equal(failed.status, 'api_error');
+        assert.match(failed.reply, /instabilidade|inconveniente/i);
+        assert.equal(aiCalls, 1);
     });
 });

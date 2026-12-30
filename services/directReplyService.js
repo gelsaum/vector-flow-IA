@@ -5,8 +5,10 @@ const { localizeServiceName, canonicalServiceKey } = require('./serviceLocalizat
 const FAQS = {
     address: /^(?:endereco|qual (?:e )?o endereco(?: de voces)?|onde (?:fica|voces ficam)|direccion|cual es la direccion|donde (?:estan|queda))$/,
     hours: /^(?:horario de funcionamento|qual (?:e )?o horario de funcionamento|que horas (?:voces )?(?:abrem|fecham)|horario de atencion|cual es el horario de atencion|a que hora (?:abren|cierran))$/,
-    services: /^(?:(?:lista de )?(?:servicos|servicios|serivcos)|(?:qual|quais|que|cuales) (?:servicos|servicios|serivcos) (?:(?:voces|vcs|ustedes) )?(?:oferecem|ofrecen|tem|tienen|fazem|hacen))$/
+    services: /^(?:(?:lista de )?(?:servicos|servicios|serivcos)|(?:qual|quais|que|cuales) (?:servicos|servicios|serivcos) (?:(?:voces|vcs|ustedes) )?(?:oferecem|ofrecen|tem|tienen|fazem|hacen)|(?:quantos|cuantos) (?:servicos|servicios|serivcos)(?: (?:voces|vcs|ustedes))?(?: (?:tem|tienen|oferecem|ofrecen))?|(?:quanto tempo|cuanto(?: tiempo)?) dura(?: cada)? (?:o |os |el |los )?(?:servico|servicos|servicio|servicios)|(?:qual|cual) (?:e |es )?(?:a |la )?(?:duracao|duracion)(?: (?:de cada|dos|de los) (?:servico|servicos|servicio|servicios))?)$/,
+    prices: /^(?:(?:tabela|lista) de (?:precos|valores|precios)|precos|valores|precios|(?:qual|quais|cual|cuales) (?:(?:e|sao|es|son) )?(?:(?:o|os|el|los) )?(?:preco|precos|valor|valores|precio|precios)(?: (?:d[aoe]|dos|das|del|de la|de los|de las) .+)?|(?:quanto|cuanto) (?:custa|custam|cuesta|cuestan|sale|salen|fica|cobra|cobran|cobram)(?: .+)?)$/
 };
+const BOOKING_TERMS_IN_PRICE = /\b(?:agendar|marcar|reservar|amanha|manana|hoje|hoy|horario|horarios|turno|turnos|\d{1,2}[:h]\d{2})\b/;
 const AVAILABILITY = /^(?:quais (?:sao )?(?:(?:os|as) )?(?:horarios|vagas)(?: disponiveis)?|(?:tem|ha) (?:horarios?|vagas?)(?: disponiveis)?|(?:que|cuales son los) (?:horarios|turnos)(?: disponibles)?|hay (?:horarios?|turnos?)(?: disponibles)?) (?:para )?(hoje|amanha|hoy|manana|\d{4}-\d{2}-\d{2}) (?:para|pra) (.+) (?:com|con) (.+)$/;
 
 function normalize(value) {
@@ -17,7 +19,10 @@ function parseRequest(text) {
     if (/[\r\n]/.test(text)) return null;
     const query = normalize(text).replace(/^[¿¡]+|[?!.,]+$/g, '').trim().replace(/^(?:e|y) /, '');
     for (const [kind, pattern] of Object.entries(FAQS)) {
-        if (pattern.test(query)) return { kind };
+        if (pattern.test(query)) {
+            if (kind === 'prices' && BOOKING_TERMS_IN_PRICE.test(query)) continue;
+            return { kind };
+        }
     }
     const match = query.match(AVAILABILITY);
     if (!match) return null;
@@ -201,11 +206,25 @@ async function reply(request, { api, lang, loadServices, loadProfessionals, onAv
             ? `🕐 Horário padrão de atendimento: das *${opening}* às *${closing}*. Os horários disponíveis para reserva variam por dia.`
             : `🕐 Horario habitual de atención: de *${opening}* a *${closing}*. La disponibilidad para reservar varía según el día.`;
     }
+    if (request.kind === 'prices') {
+        return msgs.getLocalized(lang, 'PRICE_INFO_UNAVAILABLE');
+    }
     if (request.kind === 'services') {
-        const services = await loadServices();
-        const lines = services.filter((service) => service.nombre).map((service) => `• ${localizeServiceName(service.nombre, lang)}`);
+        let services;
+        try {
+            services = await loadServices({ forceRefresh: true, strict: true });
+        } catch {
+            return msgs.getLocalized(lang, 'API_ERROR');
+        }
+        const lines = (services || [])
+            .filter((service) => service?.nombre)
+            .map((service) => {
+                const duration = Number(service.duracion);
+                const durationSuffix = Number.isFinite(duration) && duration > 0 ? ` (${duration} min)` : '';
+                return `• ${localizeServiceName(service.nombre, lang)}${durationSuffix}`;
+            });
         if (!lines.length) return null;
-        return `${isPt ? '*Serviços disponíveis*' : '*Servicios disponibles*'}\n${lines.join('\n')}`;
+        return `${isPt ? `*Serviços disponíveis (${lines.length})*` : `*Servicios disponibles (${lines.length})*`}\n${lines.join('\n')}`;
     }
 
     const date = matchingDate(request.day);

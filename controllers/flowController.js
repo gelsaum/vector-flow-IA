@@ -506,7 +506,12 @@ class FlowController {
 
                         let services;
                         let professionals;
-                        const loadServices = () => services ??= api.listarServicios?.().catch(() => []) || [];
+                        const loadServices = ({ forceRefresh = false, strict = false } = {}) => {
+                            if (forceRefresh || strict) {
+                                return api.listarServicios ? api.listarServicios(1, true, { strict }) : Promise.resolve([]);
+                            }
+                            return services ??= api.listarServicios?.().catch(() => []) || [];
+                        };
                         const loadProfessionals = () => professionals ??= api.listarProfissionaisDisponiveis?.().catch(() => []) || [];
                         const directRequest = currentSession.step === 'START' && !batch.hasAudio && !batch.images?.length
                             ? directReplyService.parseRequest(userTurnText) : null;
@@ -525,8 +530,22 @@ class FlowController {
                             : directRequest && await directReplyService.reply(directRequest, {
                                 api, lang: finalLang, loadServices, loadProfessionals, onAvailability
                             });
-                        const [catalogServices, catalogProfessionals] = directReply
-                            ? [] : await Promise.all([loadServices(), loadProfessionals()]);
+                        const needsFreshServices = /(servi[cç]os?|servicios?|dura[cç][aã]o|duraci[oó]n|quanto\s+tempo|cu[aá]nto\s+(?:tiempo|dura)|quantos|cu[aá]ntos|cat[aá]logo|pre[cç]os?|precios?|valor(?:es)?|quanto\s+custa|cu[aá]nto\s+(?:custa|cuesta|sale))/i.test(userTurnText);
+                        let catalogServices;
+                        let catalogProfessionals;
+                        if (!directReply) {
+                            try {
+                                [catalogServices, catalogProfessionals] = await Promise.all([
+                                    needsFreshServices ? loadServices({ forceRefresh: true, strict: true }) : loadServices(),
+                                    loadProfessionals()
+                                ]);
+                            } catch {
+                                const apiErrText = msgs.getLocalized(finalLang, 'API_ERROR');
+                                await sess.addHistory(phone, 'assistant', apiErrText, 'text');
+                                await sendReply(apiErrText);
+                                return { status: 'api_error', reply: apiErrText };
+                            }
+                        }
 
                         const aiResult = directReply ? { reply: directReply, provider: 'direct' } : await ai.processTurn({
                             phone,
